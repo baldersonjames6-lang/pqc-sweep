@@ -1,0 +1,2 @@
+[console_scripts]
+pqc-sweep = pqc_cli:main

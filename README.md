@@ -1,5 +1,7 @@
 # **PQC-Sweep: Config-Time Cryptographic Agility for Data Pipelines**
 
+[![CI](https://github.com/baldersonjames6-lang/pqc-sweep/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baldersonjames6-lang/pqc-sweep/actions/workflows/ci.yml)
+
 **Find every RSA/ECC call in your Python ETL, trace the data it protects to the exact database column, and rewrite it to ML-KEM-768 with a CycloneDX 1.6 CBOM and a migration you can safely run twice, all without a model ever seeing your code.**
 
 PQC-Sweep is a deterministic transpiler. Given the same repository, it produces the same CBOM, the same SQL and the same rewritten code every time, and every change it makes can be reviewed as a normal git diff.
@@ -46,7 +48,7 @@ PQC-Sweep uses **Semantic Crypto-Refactoring** instead. That means deterministic
 
 ```bash
 git clone https://github.com/baldersonjames6-lang/pqc-sweep && cd pqc-sweep
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'      # add ,pg-embedded to run the live PostgreSQL tests locally
 
 # Report only (CBOM + DDL), fail CI if any database sink can't be resolved
 .venv/bin/python pqc_cli.py --repo path/to/your/etl --dry-run --strict
@@ -123,7 +125,7 @@ $pqc$;
 
 ## Verified, not claimed
 
-The test suite (`pytest`) covers:
+The test suite (`pytest`) runs in CI on every push and PR to `main` (Python 3.9 and 3.12, against a `postgres:16` service container). It covers:
 - taint and lineage resolution, including renames, chains, column renames, subsets, drops, rebinding and helpers in other modules;
 - DDL for every dialect, including identifier and literal escaping;
 - CycloneDX 1.6 strict-schema validation and PII redaction;

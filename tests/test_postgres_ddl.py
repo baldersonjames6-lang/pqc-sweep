@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 
 import pytest
@@ -61,18 +62,37 @@ def test_other_dialects_unchanged(scan, tmp_path):
 
 @pytest.fixture(scope="module")
 def pg(tmp_path_factory):
-    pgserver = pytest.importorskip("pgserver")  # embedded PostgreSQL 16 for integration tests
-    server = pgserver.get_server(str(tmp_path_factory.mktemp("pgdata")), cleanup_mode="stop")
-    psql = os.path.join(os.path.dirname(pgserver.__file__), "pginstall", "bin", "psql")
+    """Run SQL against PostgreSQL via psql.
+
+    Uses $PQC_TEST_DATABASE_URL (e.g. the CI postgres:16 service) if set, otherwise an embedded server
+    from the optional `pgserver` package. With $PQC_REQUIRE_PG=1 a missing database fails instead of skipping.
+    """
+    url = os.environ.get("PQC_TEST_DATABASE_URL")
+    server = None
+    if url:
+        psql = shutil.which("psql")
+        if psql is None:
+            pytest.fail("PQC_TEST_DATABASE_URL is set but psql is not on PATH")
+    else:
+        try:
+            import pgserver  # embedded PostgreSQL 16 for local integration tests
+        except ImportError:
+            if os.environ.get("PQC_REQUIRE_PG") == "1":
+                pytest.fail("PQC_REQUIRE_PG=1 but neither PQC_TEST_DATABASE_URL nor pgserver is available")
+            pytest.skip("no PostgreSQL available (set PQC_TEST_DATABASE_URL or install .[pg-embedded])")
+        server = pgserver.get_server(str(tmp_path_factory.mktemp("pgdata")), cleanup_mode="stop")
+        psql = os.path.join(os.path.dirname(pgserver.__file__), "pginstall", "bin", "psql")
+        url = server.get_uri()
 
     def run(sql: str):
         return subprocess.run(
-            [psql, "-X", "-v", "ON_ERROR_STOP=1", "-d", server.get_uri(), "-At", "-c", sql],
+            [psql, "-X", "-v", "ON_ERROR_STOP=1", "-d", url, "-At", "-c", sql],
             capture_output=True, text=True,
         )
 
     yield run
-    server.cleanup()
+    if server is not None:
+        server.cleanup()
 
 
 def _column(pg, table):
