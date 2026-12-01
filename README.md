@@ -48,7 +48,8 @@ PQC-Sweep uses **Semantic Crypto-Refactoring** instead. That means deterministic
 
 ```bash
 git clone https://github.com/baldersonjames6-lang/pqc-sweep && cd pqc-sweep
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'      # add ,pg-embedded to run the live PostgreSQL tests locally
+python3 -m venv .venv && .venv/bin/pip install --upgrade pip   # editable installs need pip >= 21.3 (macOS system Python ships 21.2)
+.venv/bin/pip install -e '.[dev]'      # add ,pg-embedded to run the live PostgreSQL tests locally
 
 # Report only (CBOM + DDL), fail CI if any database sink can't be resolved
 .venv/bin/python pqc_cli.py --repo path/to/your/etl --dry-run --strict
