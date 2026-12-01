@@ -125,7 +125,7 @@ $pqc$;
 
 ## Verified, not claimed
 
-The test suite (`pytest`) runs in CI on every push and PR to `main` (Python 3.9 and 3.12, against a `postgres:16` service container). It covers:
+The test suite (`pytest`) runs in CI on every push and PR to `main` (Python 3.10 and 3.13, against a `postgres:16` service container). It covers:
 - taint and lineage resolution, including renames, chains, column renames, subsets, drops, rebinding and helpers in other modules;
 - DDL for every dialect, including identifier and literal escaping;
 - CycloneDX 1.6 strict-schema validation and PII redaction;
