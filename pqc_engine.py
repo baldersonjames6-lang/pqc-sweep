@@ -20,11 +20,17 @@ except ImportError:  # pragma: no cover - exercised by monkeypatching in tests
     get_full_name_for_node = None
 
 TOOL_NAME = "pqc-sweep"
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.2.0"
 TOOL_FILES = {"pqc_envelope.py", "pqc_engine.py", "pqc_cli.py"}
 SKIP_DIRS = {".git", ".venv", "venv", "env", "__pycache__", ".pqc_sweep", "node_modules", ".tox", ".mypy_cache"}
 
 ASYMMETRIC_PKG = "cryptography.hazmat.primitives.asymmetric"
+PADDING_MODULE = f"{ASYMMETRIC_PKG}.padding"
+ENCRYPTION_PADDINGS = {"OAEP", "PKCS1v15"}
+SIGNATURE_PADDINGS = {"PSS", "PKCS1v15"}
+PADDING_SCHEMES = {"OAEP", "PKCS1v15", "PSS"}
+CRYPTO_FUNCTION = {"encrypt": "encrypt", "decrypt": "decrypt", "sign": "sign", "verify": "verify"}
+TAINT_EXCLUDED_PARAMS = {"self", "cls"}
 APPLY_METHODS = {"apply", "map", "applymap", "transform", "agg", "aggregate"}
 PANDAS_SOURCES = {"DataFrame", "read_csv", "read_sql", "read_sql_query", "read_sql_table", "read_parquet", "read_json", "read_excel"}
 ORM_COLUMN_FACTORIES = {"Column", "mapped_column"}
@@ -36,10 +42,25 @@ FRAME_PRESERVING_METHODS = {
     "where", "mask", "replace", "reindex", "loc", "iloc",
 }
 
+# PyCryptodome APIs reported in the CBOM (not rewritten): (submodule, imported name, attribute) -> (algorithm, functions, scheme)
+PYCRYPTODOME_APIS = {
+    ("PublicKey", "RSA", "generate"): ("RSA", ("keygen",), None),
+    ("PublicKey", "RSA", "import_key"): ("RSA", ("unknown",), None),
+    ("PublicKey", "RSA", "importKey"): ("RSA", ("unknown",), None),
+    ("PublicKey", "ECC", "generate"): ("ECC", ("keygen",), None),
+    ("PublicKey", "ECC", "import_key"): ("ECC", ("unknown",), None),
+    ("Cipher", "PKCS1_OAEP", "new"): ("RSA", ("encrypt", "decrypt"), "OAEP"),
+    ("Cipher", "PKCS1_v1_5", "new"): ("RSA", ("encrypt", "decrypt"), "PKCS1v15"),
+    ("Signature", "pkcs1_15", "new"): ("RSA", ("sign", "verify"), "PKCS1v15"),
+    ("Signature", "pss", "new"): ("RSA", ("sign", "verify"), "PSS"),
+    ("Signature", "DSS", "new"): ("ECC", ("sign", "verify"), "DSS"),
+}
+
 ENVELOPE_MODULE = "pqc_envelope"
 ENVELOPE_CLASS = "QuantumSafeHybridEnvelope"
 ENVELOPE_KEY_LOADER = "load_mlkem_public_key"
-ENVELOPE_IMPORT = f"from {ENVELOPE_MODULE} import {ENVELOPE_CLASS}, {ENVELOPE_KEY_LOADER}"
+ENVELOPE_PRIVATE_LOADER = "load_mlkem_private_key"
+ENVELOPE_IMPORT = f"from {ENVELOPE_MODULE} import {ENVELOPE_CLASS}, {ENVELOPE_PRIVATE_LOADER}, {ENVELOPE_KEY_LOADER}"
 
 # Fixed namespace so the CBOM serial number is a pure function of the scanned sources.
 _CBOM_NAMESPACE = uuid.UUID("6f3a1c9e-2b7d-5e40-9a1f-8c2d4e6b0a17")
@@ -52,6 +73,7 @@ MLKEM768_CIPHERTEXT_BYTES = 1088
 GCM_NONCE_BYTES = 12
 GCM_TAG_BYTES = 16
 ENVELOPE_HEADER = "pqc:v1:mlkem768"
+BINARY_MAGIC = b"PQC\x01"
 
 DIALECTS = ("postgresql", "mysql", "mssql", "sqlite")
 
@@ -74,8 +96,18 @@ def envelope_length(max_plaintext_bytes: int) -> int:
 
 
 def column_width(max_plaintext_bytes: int) -> int:
-    """Smallest power of two >= the envelope length (never below 2048)."""
-    width = envelope_length(max_plaintext_bytes)
+    """Smallest power of two (>= 2048) that fits both stored forms of the envelope.
+
+    Text form: `pqc:v1:mlkem768:...` from QuantumSafeHybridEnvelope.encrypt.
+    Binary form: base64 of the bytes from encrypt_bytes (what rewritten `.encrypt()` call sites return,
+    typically base64-encoded by the caller before storage).
+    """
+
+    def b64len(n: int) -> int:
+        return 4 * ((n + 2) // 3)
+
+    binary = len(BINARY_MAGIC) + MLKEM768_CIPHERTEXT_BYTES + GCM_NONCE_BYTES + max_plaintext_bytes + GCM_TAG_BYTES
+    width = max(envelope_length(max_plaintext_bytes), b64len(binary))
     return max(2048, 1 << (width - 1).bit_length())
 
 
@@ -164,6 +196,9 @@ class _Module:
         self.tree = tree
         self.imports: dict[str, tuple[str, str | None]] = {}  # local alias -> (module, attr or None)
         self.crypto_aliases: dict[str, str] = {}  # local alias -> "rsa" | "ec"
+        self.padding_aliases: set[str] = set()  # local names bound to ...asymmetric.padding
+        self.padding_ctors: dict[str, str] = {}  # local name -> "OAEP" | "PKCS1v15" | "PSS" (from ...padding import OAEP)
+        self.padding_vars: dict[str, str] = {}  # NAME = padding.OAEP(...) anywhere in the module
         self.constants: dict[str, str] = {}  # module-level NAME = "literal"
         self.parents: dict[ast.AST, ast.AST] = {}
         for parent in ast.walk(tree):
@@ -176,12 +211,67 @@ class _Module:
                         self.constants[tgt.id] = stmt.value.value
 
 
+def padding_kind(expr, mod: _Module) -> str | None:
+    """'OAEP' | 'PKCS1v15' | 'PSS' if `expr` is a cryptography padding object (constructor call or a variable bound to one)."""
+    if isinstance(expr, ast.Name):
+        return mod.padding_vars.get(expr.id)
+    if not isinstance(expr, ast.Call):
+        return None
+    func = expr.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in mod.padding_aliases:
+        return func.attr if func.attr in PADDING_SCHEMES else None
+    if isinstance(func, ast.Name):
+        return mod.padding_ctors.get(func.id)
+    return None
+
+
+def rsa_operation(call, mod: _Module) -> tuple[str, str] | None:
+    """(op, scheme) for RSA encrypt/decrypt (OAEP/PKCS1v15) and sign/verify (PSS/PKCS1v15) calls, detected by padding.
+
+    The `cryptography` RSA API always takes an explicit padding object, so this finds RSA operations no matter
+    where the key came from (generated locally, loaded from PEM, passed in as a parameter, held on `self`).
+    """
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
+        return None
+    op = call.func.attr
+    if op not in CRYPTO_FUNCTION:
+        return None
+    allowed = ENCRYPTION_PADDINGS if op in ("encrypt", "decrypt") else SIGNATURE_PADDINGS
+    for cand in list(call.args) + [k.value for k in call.keywords if k.arg == "padding"]:
+        kind = padding_kind(cand, mod)
+        if kind in allowed:
+            return op, kind
+    return None
+
+
+def _register_padding_vars(mod: _Module) -> None:
+    for node in ast.walk(mod.tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            kind = padding_kind(node.value, mod) if isinstance(node.value, ast.Call) else None
+            if kind:
+                mod.padding_vars[node.targets[0].id] = kind
+
+
+def remediation_text(algorithm: str, functions: set, library: str | None = None) -> str:
+    if library == "pycryptodome":
+        return "manual review: PyCryptodome usage is reported but not auto-rewritten (ML-KEM / ML-DSA migration needed)"
+    if algorithm != "RSA":
+        return "manual review: ECC usage is reported but not auto-rewritten"
+    if functions & {"encrypt", "decrypt"}:
+        return (f"auto-rewritable: encrypt/decrypt call sites move to {ENVELOPE_MODULE}.{ENVELOPE_CLASS} "
+                "(ML-KEM-768 + AES-256-GCM; decrypt keeps an RSA fallback for legacy data)")
+    if functions & {"sign", "verify"}:
+        return "manual review: migrate signatures to ML-DSA (FIPS 204); not auto-rewritten"
+    return "manual review: RSA key generation found; migrate its consumers (not auto-rewritten)"
+
+
 class TaintTracker(ast.NodeVisitor):
     """Pass 1: import maps, RSA/ECC sinks, ORM models. Pass 2: cross-file call sites and database writes."""
 
     def __init__(self, repo: str):
         self.repo = os.path.abspath(repo)
         self.modules: dict[str, _Module] = {}
+        self.skipped_files: list[str] = []  # unparseable or non-UTF-8 files
         self.sinks: dict[tuple[str, str], dict] = {}
         self.functions: dict[tuple[str, str], tuple[_Module, ast.AST]] = {}
         self.orm_models: dict[tuple[str, str], dict] = {}
@@ -194,14 +284,27 @@ class TaintTracker(ast.NodeVisitor):
     # ---------- pass 1 ----------
     def scan(self) -> list[dict]:
         for rel in iter_python_files(self.repo):
-            with open(os.path.join(self.repo, rel), encoding="utf-8") as fh:
-                source = fh.read()
+            with open(os.path.join(self.repo, rel), "rb") as fh:
+                raw = fh.read()
             try:
+                # Decode bytes directly (not text mode) so CRLF line endings survive a rewrite.
+                source = raw.decode("utf-8-sig")
                 tree = ast.parse(source, filename=rel)
-            except SyntaxError:
+            except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
+                self.skipped_files.append(f"{rel}: {type(exc).__name__}")
                 continue
             mod = _Module(module_name(rel), rel, source, tree)
+            mod.bom = raw.startswith(b"\xef\xbb\xbf")
             self.modules[mod.name] = mod
+        for mod in self.modules.values():
+            # imports first so padding aliases are known before padding variables and functions are analysed
+            self._mod = mod
+            for node in ast.walk(mod.tree):
+                if isinstance(node, ast.Import):
+                    self.visit_Import(node)
+                elif isinstance(node, ast.ImportFrom):
+                    self.visit_ImportFrom(node)
+            _register_padding_vars(mod)
         for mod in self.modules.values():
             self._mod, self._scope, self._func_depth = mod, [], 0
             self.visit(mod.tree)
@@ -218,6 +321,8 @@ class TaintTracker(ast.NodeVisitor):
             self._mod.imports[local] = (alias.name if alias.asname else local, None)
             if alias.asname and alias.name in (f"{ASYMMETRIC_PKG}.rsa", f"{ASYMMETRIC_PKG}.ec"):
                 self._mod.crypto_aliases[alias.asname] = alias.name.rsplit(".", 1)[1]
+            if alias.asname and alias.name == PADDING_MODULE:
+                self._mod.padding_aliases.add(alias.asname)
 
     def visit_ImportFrom(self, node: ast.ImportFrom):
         base = node.module or ""
@@ -229,6 +334,10 @@ class TaintTracker(ast.NodeVisitor):
             self._mod.imports[local] = (base, alias.name)
             if base == ASYMMETRIC_PKG and alias.name in ("rsa", "ec"):
                 self._mod.crypto_aliases[local] = alias.name
+            if base == ASYMMETRIC_PKG and alias.name == "padding":
+                self._mod.padding_aliases.add(local)
+            if base == PADDING_MODULE and alias.name in PADDING_SCHEMES:
+                self._mod.padding_ctors[local] = alias.name
 
     def visit_ClassDef(self, node: ast.ClassDef):
         if not self._scope:
@@ -293,7 +402,7 @@ class TaintTracker(ast.NodeVisitor):
 
     def _asset_from_keygen(self, call: ast.Call, kind: str, function: str | None) -> dict:
         kw = {k.arg: k.value for k in call.keywords if k.arg}
-        asset = {"file": self._mod.relpath, "line": call.lineno, "function": function, "code": _short(call), "functions": ["keygen"]}
+        asset = {"file": self._mod.relpath, "line": call.lineno, "function": function, "code": _short(call), "functions": ["keygen"], "scheme": None}
         if kind == "rsa":
             size_node = kw.get("key_size", call.args[1] if len(call.args) > 1 else None)
             size = size_node.value if isinstance(size_node, ast.Constant) else None
@@ -309,18 +418,25 @@ class TaintTracker(ast.NodeVisitor):
         return asset
 
     def _analyse_function(self, fn, qualname: str):
+        """Record RSA/ECC assets in `fn`; register it as a taint sink if it RSA-encrypts one of its parameters.
+
+        Key generation alone never makes a function a sink: functions that *create* keys (TLS certs,
+        `generate_keys()` helpers) are reported in the CBOM but are not rewritten.
+        """
+        mod = self._mod
         params = _params(fn)
-        key_vars: set[str] = set()
-        pub_vars: set[str] = set()
-        keygens: list[dict] = []
-        body_nodes = list(_own_nodes(fn))
-        for node in body_nodes:
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                kind = self._keygen_kind(node.value)
-                if kind:
-                    key_vars.add(node.targets[0].id)
-                    keygens.append(self._asset_from_keygen(node.value, kind, qualname))
-        for node in body_nodes:
+        key_size: dict[str, int | None] = {}
+        nodes = list(_own_nodes(fn))
+        assets: list[dict] = []
+        for node in nodes:
+            kind = self._keygen_kind(node)
+            if kind:
+                asset = self._asset_from_keygen(node, kind, qualname)
+                assets.append(asset)
+                parent = self._mod.parents.get(node)
+                if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name):
+                    key_size[parent.targets[0].id] = asset["key_size"]
+        for node in nodes:
             if (
                 isinstance(node, ast.Assign)
                 and len(node.targets) == 1
@@ -329,51 +445,99 @@ class TaintTracker(ast.NodeVisitor):
                 and isinstance(node.value.func, ast.Attribute)
                 and node.value.func.attr == "public_key"
                 and isinstance(node.value.func.value, ast.Name)
-                and node.value.func.value.id in key_vars
+                and node.value.func.value.id in key_size
             ):
-                pub_vars.add(node.targets[0].id)
-        if not keygens:
+                key_size[node.targets[0].id] = key_size[node.value.func.value.id]
+        encrypts = []
+        for node in nodes:
+            found = rsa_operation(node, mod)
+            if not found:
+                continue
+            op, scheme = found
+            recv = node.func.value
+            assets.append(self._asset_from_operation(node, op, scheme, qualname, key_size.get(recv.id) if isinstance(recv, ast.Name) else None))
+            if op == "encrypt":
+                encrypts.append(node)
+        self.assets.extend(assets)
+        if not encrypts:
             return
-        encrypt_calls = [
-            n
-            for n in body_nodes
-            if isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "encrypt"
-            and isinstance(n.func.value, ast.Name)
-            and n.func.value.id in key_vars | pub_vars
-        ]
-        tainted_index, kind = None, "keygen-only"
-        if encrypt_calls:
-            kind = "encrypt-call"
-            for asset in keygens:
-                asset["functions"] = ["encrypt", "keygen"]
-            arg = encrypt_calls[0].args[0] if encrypt_calls[0].args else None
-            root = self._resolve_to_param(arg, fn, params)
-            tainted_index = params.index(root) if root in params else None
-        elif params:
-            # No explicit .encrypt(): the function is an encryption wrapper; its first input is the tainted value.
-            tainted_index = 0
-        self.sinks[(self._mod.name, qualname)] = {
-            "module": self._mod.name,
-            "file": self._mod.relpath,
+        taint_params = [p for p in params if p not in TAINT_EXCLUDED_PARAMS]
+        root = self._resolve_to_param(encrypts[0].args[0] if encrypts[0].args else None, fn, taint_params)
+        if root not in taint_params:
+            return  # encrypts something that is not an input of this function: CBOM asset only
+        self.sinks[(mod.name, qualname)] = {
+            "module": mod.name,
+            "file": mod.relpath,
             "function": qualname,
             "line": fn.lineno,
             "params": params,
-            "tainted_index": tainted_index,
-            "kind": kind,
-            "key_vars": sorted(key_vars),
-            "pub_vars": sorted(pub_vars),
-            "encrypt_lines": [c.lineno for c in encrypt_calls],
-            "assets": keygens,
+            "tainted_index": params.index(root),
+            "kind": "encrypt-call",
+            "encrypt_lines": [c.lineno for c in encrypts],
+            "assets": [a for a in assets if "encrypt" in a["functions"]],
         }
-        self.assets.extend(keygens)
+
+    def _asset_from_operation(self, call: ast.Call, op: str, scheme: str, function: str | None, key_size: int | None) -> dict:
+        return {
+            "file": self._mod.relpath,
+            "line": call.lineno,
+            "function": function,
+            "code": _short(_redact_literals(call)),
+            "functions": [CRYPTO_FUNCTION[op]],
+            "algorithm": "RSA",
+            "key_size": key_size,
+            "curve": None,
+            "scheme": scheme,
+        }
 
     def visit_Call(self, node: ast.Call):
-        kind = self._keygen_kind(node)
-        if kind and self._func_depth == 0:
-            self.assets.append(self._asset_from_keygen(node, kind, None))
+        if self._func_depth == 0:
+            kind = self._keygen_kind(node)
+            if kind:
+                self.assets.append(self._asset_from_keygen(node, kind, None))
+            found = rsa_operation(node, self._mod)
+            if found:
+                self.assets.append(self._asset_from_operation(node, found[0], found[1], None, None))
+        pycrypto = self._pycryptodome_asset(node)
+        if pycrypto:
+            self.assets.append(pycrypto)
         self.generic_visit(node)
+
+    def _pycryptodome_asset(self, call: ast.Call) -> dict | None:
+        """PyCryptodome (Crypto.* / Cryptodome.*) RSA/ECC usage: reported in the CBOM, never rewritten."""
+        func = call.func
+        if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)):
+            return None
+        target = self._mod.imports.get(func.value.id)
+        if not target or target[1] is None:
+            return None
+        module, name = target
+        root = module.split(".")[0]
+        if root not in ("Crypto", "Cryptodome"):
+            return None
+        sub = module.split(".", 1)[1] if "." in module else ""
+        spec = PYCRYPTODOME_APIS.get((sub, name, func.attr))
+        if spec is None:
+            return None
+        algorithm, functions, scheme = spec
+        key_size, curve = None, None
+        if (name, func.attr) == ("RSA", "generate") and call.args and isinstance(call.args[0], ast.Constant):
+            key_size = call.args[0].value
+        if (name, func.attr) == ("ECC", "generate"):
+            curve_node = next((k.value for k in call.keywords if k.arg == "curve"), None)
+            curve = _const_str(curve_node)
+        return {
+            "file": self._mod.relpath,
+            "line": call.lineno,
+            "function": ".".join(self._scope) or None,
+            "code": _short(_redact_literals(call)),
+            "functions": list(functions),
+            "algorithm": algorithm,
+            "key_size": key_size,
+            "curve": curve,
+            "scheme": scheme,
+            "library": "pycryptodome",
+        }
 
     def _resolve_to_param(self, node, fn, params, depth: int = 0):
         if depth > 6 or node is None:
@@ -717,7 +881,7 @@ class TaintTracker(ast.NodeVisitor):
                     },
                     "destination": destination,
                     "db_writes": writes,
-                    "assets": [{k: a[k] for k in ("algorithm", "key_size", "curve", "file", "line")} for a in sink["assets"]],
+                    "assets": [{k: a[k] for k in ("algorithm", "key_size", "curve", "file", "line", "functions", "scheme")} for a in sink["assets"]],
                 }
             )
 
@@ -749,9 +913,13 @@ class TaintTracker(ast.NodeVisitor):
 
     def to_cbom(self) -> dict:
         def asset_name(a):
+            suffix = " (PyCryptodome)" if a.get("library") == "pycryptodome" else ""
             if a["algorithm"] == "RSA":
-                return f"RSA-{a['key_size']}" if a["key_size"] else "RSA"
-            return f"ECC-{a['curve']}" if a["curve"] else "ECC"
+                base = f"RSA-{a['key_size']}" if a["key_size"] else "RSA"
+                if set(a["functions"]) <= {"sign", "verify"}:
+                    return f"{base}-{a.get('scheme') or 'signature'}{suffix}"
+                return base + suffix
+            return (f"ECC-{a['curve']}" if a["curve"] else "ECC") + suffix
 
         groups: dict[str, dict] = {}
         for asset in sorted(self.assets, key=lambda a: (a["file"], a["line"])):
@@ -775,14 +943,20 @@ class TaintTracker(ast.NodeVisitor):
                 "nistQuantumSecurityLevel": 0,
             }
             if asset["algorithm"] == "RSA":
-                algo["primitive"] = "pke"
+                funcs = g["functions"]
+                if funcs & {"encrypt", "decrypt"}:
+                    algo["primitive"] = "pke"
+                elif funcs & {"sign", "verify"}:
+                    algo["primitive"] = "signature"
+                else:
+                    algo["primitive"] = "unknown"  # key generated here; usage not visible in this function
                 if asset["key_size"]:
                     algo["parameterSetIdentifier"] = str(asset["key_size"])
                     if asset["key_size"] in _RSA_CLASSICAL_BITS:
                         algo["classicalSecurityLevel"] = _RSA_CLASSICAL_BITS[asset["key_size"]]
                 oid = RSA_OID
             else:
-                algo["primitive"] = "other"
+                algo["primitive"] = "signature" if g["functions"] & {"sign", "verify"} else "other"
                 if asset["curve"]:
                     algo["curve"] = asset["curve"]
                 oid = EC_OID
@@ -790,9 +964,7 @@ class TaintTracker(ast.NodeVisitor):
                 {"name": "pqc-sweep:quantum-vulnerable", "value": "true"},
                 {
                     "name": "pqc-sweep:remediation",
-                    "value": f"{ENVELOPE_MODULE}.{ENVELOPE_CLASS} (ML-KEM-768 + AES-256-GCM, RSA-OAEP legacy read)"
-                    if asset["algorithm"] == "RSA"
-                    else "manual review: ECC usage is reported but not auto-mutated",
+                    "value": remediation_text(asset["algorithm"], g["functions"], asset.get("library")),
                 },
             ]
             for f in g["flows"]:
@@ -804,7 +976,7 @@ class TaintTracker(ast.NodeVisitor):
             components.append(
                 {
                     "type": "cryptographic-asset",
-                    "bom-ref": f"crypto/algorithm/{name.lower()}",
+                    "bom-ref": "crypto/algorithm/" + name.lower().replace(" (pycryptodome)", "/pycryptodome"),
                     "name": name,
                     "cryptoProperties": {"assetType": "algorithm", "algorithmProperties": algo, "oid": oid},
                     "evidence": {
@@ -844,41 +1016,92 @@ class TaintTracker(ast.NodeVisitor):
 # ====================================================================================
 # Mutation
 # ====================================================================================
+#
+# Rewrite rules (identical for the libcst and ast rewriters):
+#   <key>.encrypt(data, <RSA padding>)  ->  QuantumSafeHybridEnvelope().encrypt_bytes(data, load_mlkem_public_key())
+#   <key>.decrypt(ct, <RSA padding>)    ->  QuantumSafeHybridEnvelope().decrypt(
+#                                              ct, {'mlkem': load_mlkem_private_key, 'rsa': <key>},
+#                                              legacy_padding=<RSA padding>)
+# Both keep the call's return type (bytes). Decrypt keeps the original RSA key and padding, so data written
+# before the migration still decrypts; the ML-KEM private key is only loaded when a PQC value is read.
+# In functions that were rewritten, RSA key generation / .public_key() assignments that are no longer
+# referenced are removed. Key generation elsewhere, signatures and ECC are never touched.
 
 
-def _removed_vars(sink: dict) -> set[str]:
-    return set(sink["key_vars"]) | set(sink["pub_vars"])
+def module_context(source: str, filename: str) -> _Module:
+    """Parse `source` and resolve its crypto import aliases and padding variables."""
+    tree = ast.parse(source, filename=filename)
+    mod = _Module(module_name(filename) if filename.endswith(".py") else filename, filename, source, tree)
+    resolver = TaintTracker(".")
+    resolver._mod = mod
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            resolver.visit_Import(node)
+        elif isinstance(node, ast.ImportFrom):
+            resolver.visit_ImportFrom(node)
+    _register_padding_vars(mod)
+    return mod
 
 
-def _leftover_refs(source: str, removed: set[str]) -> set[str]:
-    return {n.id for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in removed}
+def has_rewritable_calls(mod: _Module) -> bool:
+    return any((rsa_operation(n, mod) or ("",))[0] in ("encrypt", "decrypt") for n in ast.walk(mod.tree))
 
 
-def _rsa_sinks(sinks: dict[str, dict]) -> dict[str, dict]:
-    return {name: s for name, s in sinks.items() if any(a["algorithm"] == "RSA" for a in s["assets"])}
+def _padding_arg(call: ast.Call, mod: _Module):
+    for cand in list(call.args[1:]) + [k.value for k in call.keywords if k.arg == "padding"]:
+        if padding_kind(cand, mod):
+            return cand
+    return None
+
+
+def _key_names(fn, mod: _Module) -> set[str]:
+    """Names in `fn` bound to an RSA private key from generate_private_key() or to its .public_key()."""
+    names: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in _own_nodes(fn):
+            if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+                continue
+            target, value = node.targets[0].id, node.value
+            if target in names or not isinstance(value, ast.Call) or not isinstance(value.func, ast.Attribute):
+                continue
+            func = value.func
+            is_keygen = func.attr == "generate_private_key" and isinstance(func.value, ast.Name) and mod.crypto_aliases.get(func.value.id) == "rsa"
+            is_pub = func.attr == "public_key" and isinstance(func.value, ast.Name) and func.value.id in names
+            if is_keygen or is_pub:
+                names.add(target)
+                changed = True
+    return names
+
+
+def _unused_crypto_aliases(mod: _Module, used: set[str]) -> set[str]:
+    candidates = {a for a, k in mod.crypto_aliases.items() if k == "rsa"} | set(mod.padding_aliases) | set(mod.padding_ctors)
+    return {a for a in candidates if a not in used}
+
+
+def _is_crypto_import_module(name: str | None) -> bool:
+    return name in (ASYMMETRIC_PKG, PADDING_MODULE)
 
 
 class ASTMutator(ast.NodeTransformer):
     """Fallback rewriter on the stdlib `ast`. Comments and formatting are NOT preserved."""
 
-    def __init__(self, sinks: dict[str, dict], crypto_aliases: dict[str, str]):
-        self.sinks = _rsa_sinks(sinks)
-        self.rsa_aliases = {alias for alias, kind in crypto_aliases.items() if kind == "rsa"}
-        self.mutated_functions: list[str] = []
-        self.skipped: list[str] = []
-        self._current: dict | None = None
+    def __init__(self, mod: _Module):
+        self.mod = mod
+        self.rewritten: list[tuple[str, str]] = []  # (qualname or <module>, op)
         self._scope: list[str] = []
 
     @staticmethod
-    def _envelope_call(arg) -> ast.Call:
+    def _envelope(method: str, args: list, keywords: list | None = None) -> ast.Call:
         return ast.Call(
             func=ast.Attribute(
                 value=ast.Call(func=ast.Name(id=ENVELOPE_CLASS, ctx=ast.Load()), args=[], keywords=[]),
-                attr="encrypt",
+                attr=method,
                 ctx=ast.Load(),
             ),
-            args=[arg, ast.Call(func=ast.Name(id=ENVELOPE_KEY_LOADER, ctx=ast.Load()), args=[], keywords=[])],
-            keywords=[],
+            args=args,
+            keywords=keywords or [],
         )
 
     def visit_ClassDef(self, node):
@@ -888,82 +1111,83 @@ class ASTMutator(ast.NodeTransformer):
         return node
 
     def visit_FunctionDef(self, node):
-        qualname = ".".join(self._scope + [node.name])
-        sink = self.sinks.get(qualname)
         self._scope.append(node.name)
-        try:
-            if sink is None:
-                outer, self._current = self._current, None
-                node = self.generic_visit(node)
-                self._current = outer
-                return node
-            removed = _removed_vars(sink)
-            original = ast.unparse(node)
-            node.body = [
-                stmt
-                for stmt in node.body
-                if not (isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) and t.id in removed for t in stmt.targets))
-            ]
-            outer, self._current = self._current, sink
-            node = self.generic_visit(node)
-            self._current = outer
-            if sink["kind"] == "keygen-only" and sink["tainted_index"] is not None:
-                param = sink["params"][sink["tainted_index"]]
-                returns = [s for s in _own_nodes(node) if isinstance(s, ast.Return)]
-                for ret in returns:
-                    ret.value = self._envelope_call(ast.Name(id=param, ctx=ast.Load()))
-                if not returns:
-                    node.body.append(ast.Return(value=self._envelope_call(ast.Name(id=param, ctx=ast.Load()))))
-            if not node.body:
-                node.body = [ast.Pass()]
-            leftovers = _leftover_refs(ast.unparse(ast.fix_missing_locations(node)), removed)
-            if leftovers:
-                # Key material is still used elsewhere in the function: leave it untouched for manual review.
-                self.skipped.append(f"{qualname} (still references {', '.join(sorted(leftovers))})")
-                return ast.parse(original).body[0]
-            self.mutated_functions.append(qualname)
-            return node
-        finally:
-            self._scope.pop()
+        before = len(self.rewritten)
+        node = self.generic_visit(node)
+        if len(self.rewritten) > before:
+            self._drop_unused_keys(node)
+        self._scope.pop()
+        return node
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_Call(self, node: ast.Call):
         self.generic_visit(node)
-        sink = self._current
-        if (
-            sink
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "encrypt"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in _removed_vars(sink)
-            and node.args
-        ):
-            return self._envelope_call(node.args[0])
-        return node
+        found = rsa_operation(node, self.mod)
+        if not found or found[0] not in ("encrypt", "decrypt") or not node.args:
+            return node
+        op = found[0]
+        where = ".".join(self._scope) or "<module>"
+        if op == "encrypt":
+            loader = ast.Call(func=ast.Name(id=ENVELOPE_KEY_LOADER, ctx=ast.Load()), args=[], keywords=[])
+            new = self._envelope("encrypt_bytes", [node.args[0], loader])
+        else:
+            keys = ast.Dict(
+                keys=[ast.Constant(value="mlkem"), ast.Constant(value="rsa")],
+                values=[ast.Name(id=ENVELOPE_PRIVATE_LOADER, ctx=ast.Load()), node.func.value],
+            )
+            new = self._envelope("decrypt", [node.args[0], keys], [ast.keyword(arg="legacy_padding", value=_padding_arg(node, self.mod))])
+        self.rewritten.append((where, op))
+        return ast.copy_location(new, node)
+
+    def _drop_unused_keys(self, fn) -> None:
+        keys = _key_names(fn, self.mod)
+        while keys:
+            loaded = {n.id for n in _own_nodes(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            removable = keys - loaded
+            if not removable:
+                return
+            removed = False
+            for holder in [fn] + [n for n in _own_nodes(fn) if hasattr(n, "body") and isinstance(n.body, list)]:
+                for field in ("body", "orelse", "finalbody"):
+                    stmts = getattr(holder, field, None)
+                    if not isinstance(stmts, list):
+                        continue
+                    kept = [
+                        s for s in stmts
+                        if not (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) and s.targets[0].id in removable)
+                    ]
+                    if len(kept) != len(stmts):
+                        removed = True
+                        setattr(holder, field, kept or [ast.Pass()])
+            keys -= removable
+            if not removed:
+                return
 
     def visit_Module(self, node: ast.Module):
         self.generic_visit(node)
-        if not self.mutated_functions:
+        if not self.rewritten:
             return node
-        still_used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        unused = _unused_crypto_aliases(self.mod, used)
         new_body = []
         for stmt in node.body:
-            if isinstance(stmt, ast.ImportFrom) and stmt.module == ASYMMETRIC_PKG and stmt.level == 0:
-                stmt.names = [a for a in stmt.names if not ((a.asname or a.name) in self.rsa_aliases and (a.asname or a.name) not in still_used)]
+            if isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and _is_crypto_import_module(stmt.module):
+                stmt.names = [a for a in stmt.names if (a.asname or a.name) not in unused]
                 if not stmt.names:
                     continue
             if isinstance(stmt, ast.Import):
-                stmt.names = [a for a in stmt.names if not (a.asname in self.rsa_aliases and a.asname not in still_used)]
+                stmt.names = [a for a in stmt.names if not (a.asname and a.asname in unused)]
                 if not stmt.names:
                     continue
             new_body.append(stmt)
-        insert_at = 0
+        insert_at = 0  # after the module's leading docstring/import block
         for i, stmt in enumerate(new_body):
             is_docstring = i == 0 and isinstance(stmt, ast.Expr) and _const_str(stmt.value) is not None
-            is_future = isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__"
-            if is_docstring or is_future:
+            if is_docstring or isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 insert_at = i + 1
+            else:
+                break
         if not any(isinstance(s, ast.ImportFrom) and s.module == ENVELOPE_MODULE for s in new_body):
             new_body.insert(insert_at, ast.parse(ENVELOPE_IMPORT).body[0])
         node.body = new_body
@@ -996,118 +1220,124 @@ if cst is not None:
             out.append(cst.SimpleStatementLine(body=[cst.Pass()], leading_lines=carried))
         return out
 
-    def _envelope_call_cst(arg_value):
-        return cst.Call(
-            func=cst.Attribute(value=cst.Call(func=cst.Name(ENVELOPE_CLASS)), attr=cst.Name("encrypt")),
-            args=[
-                cst.Arg(value=arg_value, comma=cst.Comma(whitespace_after=cst.SimpleWhitespace(" "))),
-                cst.Arg(value=cst.Call(func=cst.Name(ENVELOPE_KEY_LOADER))),
-            ],
-        )
+    def _cst_padding_kind(node, mod: _Module):
+        if isinstance(node, cst.Name):
+            return mod.padding_vars.get(node.value)
+        if isinstance(node, cst.Call):
+            func = node.func
+            if isinstance(func, cst.Attribute) and isinstance(func.value, cst.Name) and func.value.value in mod.padding_aliases:
+                return func.attr.value if func.attr.value in PADDING_SCHEMES else None
+            if isinstance(func, cst.Name):
+                return mod.padding_ctors.get(func.value)
+        return None
+
+    def _cst_rsa_op(call, mod: _Module):
+        """(op, padding_node) for RSA encrypt/decrypt calls in the CST, mirroring rsa_operation()."""
+        if not isinstance(call.func, cst.Attribute) or call.func.attr.value not in ("encrypt", "decrypt"):
+            return None
+        if not call.args or call.args[0].star or call.args[0].keyword is not None:
+            return None
+        for arg in call.args[1:]:
+            if arg.star:
+                continue
+            if arg.keyword is not None and arg.keyword.value != "padding":
+                continue
+            if _cst_padding_kind(arg.value, mod) in ENCRYPTION_PADDINGS:
+                return call.func.attr.value, arg.value
+        return None
 
     class CSTMutator(cst.CSTTransformer):
         """Comment-preserving rewriter on libcst's concrete syntax tree."""
 
-        def __init__(self, sinks: dict[str, dict], crypto_aliases: dict[str, str]):
+        def __init__(self, mod: _Module, module):
             super().__init__()
-            self.sinks = _rsa_sinks(sinks)
-            self.rsa_aliases = {alias for alias, kind in crypto_aliases.items() if kind == "rsa"}
-            self.mutated_functions: list[str] = []
-            self.skipped: list[str] = []
+            self.mod = mod
+            self.module = module
+            self.rewritten: list[tuple[str, str]] = []
             self._scope: list[str] = []
-            self._sink_stack: list = []
+            self._counts: list[int] = []
 
-        @property
-        def _current(self):
-            return self._sink_stack[-1] if self._sink_stack else None
+        def _code(self, node) -> str:
+            return self.module.code_for_node(node)
 
         def visit_ClassDef(self, node):
             self._scope.append(node.name.value)
-            self._sink_stack.append(None)
 
         def leave_ClassDef(self, original, updated):
             self._scope.pop()
-            self._sink_stack.pop()
             return updated
 
         def visit_FunctionDef(self, node):
             self._scope.append(node.name.value)
-            self._sink_stack.append(self.sinks.get(".".join(self._scope)))
+            self._counts.append(len(self.rewritten))
 
         def leave_Call(self, original, updated):
-            sink = self._current
-            func = updated.func
-            if (
-                sink
-                and isinstance(func, cst.Attribute)
-                and func.attr.value == "encrypt"
-                and isinstance(func.value, cst.Name)
-                and func.value.value in _removed_vars(sink)
-                and updated.args
-            ):
-                return _envelope_call_cst(updated.args[0].value)
-            return updated
-
-        def leave_Return(self, original, updated):
-            sink = self._current
-            if sink and sink["kind"] == "keygen-only" and sink["tainted_index"] is not None:
-                return updated.with_changes(value=_envelope_call_cst(cst.Name(sink["params"][sink["tainted_index"]])))
-            return updated
+            found = _cst_rsa_op(updated, self.mod)
+            if not found:
+                return updated
+            op, pad = found
+            data = self._code(updated.args[0].value)
+            if op == "encrypt":
+                code = f"{ENVELOPE_CLASS}().encrypt_bytes({data}, {ENVELOPE_KEY_LOADER}())"
+            else:
+                receiver = self._code(updated.func.value)
+                code = (
+                    f"{ENVELOPE_CLASS}().decrypt({data}, {{'mlkem': {ENVELOPE_PRIVATE_LOADER}, 'rsa': {receiver}}}, "
+                    f"legacy_padding={self._code(pad)})"
+                )
+            self.rewritten.append((".".join(self._scope) or "<module>", op))
+            return cst.parse_expression(code)
 
         def leave_FunctionDef(self, original, updated):
-            qualname = ".".join(self._scope)
-            sink = self._sink_stack.pop()
+            before = self._counts.pop()
             self._scope.pop()
-            if sink is None:
+            if len(self.rewritten) == before or not isinstance(updated.body, cst.IndentedBlock):
                 return updated
-            if not isinstance(updated.body, cst.IndentedBlock):
-                self.skipped.append(f"{qualname} (single-line function body)")
-                return original
-            removed = _removed_vars(sink)
-
-            def drop_key_assignments(stmt):
-                if isinstance(stmt, cst.SimpleStatementLine) and len(stmt.body) == 1 and isinstance(stmt.body[0], cst.Assign):
-                    if all(isinstance(t.target, cst.Name) and t.target.value in removed for t in stmt.body[0].targets):
-                        return None
-                return stmt
-
-            body = _splice_body(updated.body.body, drop_key_assignments)
-            if sink["kind"] == "keygen-only" and sink["tainted_index"] is not None:
+            while True:
                 probe = ast.parse(cst.Module(body=[updated]).code).body[0]
-                if not any(isinstance(n, ast.Return) for n in _own_nodes(probe)):
-                    param = sink["params"][sink["tainted_index"]]
-                    body.append(cst.SimpleStatementLine(body=[cst.Return(value=_envelope_call_cst(cst.Name(param)))]))
-            if not body:
-                body = [cst.SimpleStatementLine(body=[cst.Pass()])]
-            new_fn = updated.with_changes(body=updated.body.with_changes(body=body))
-            leftovers = _leftover_refs(cst.Module(body=[new_fn]).code, removed)
-            if leftovers:
-                self.skipped.append(f"{qualname} (still references {', '.join(sorted(leftovers))})")
-                return original
-            self.mutated_functions.append(qualname)
-            return new_fn
+                keys = _key_names(probe, self.mod)
+                loaded = {n.id for n in _own_nodes(probe) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+                removable = keys - loaded
+                if not removable:
+                    return updated
+
+                def drop(stmt, removable=removable):
+                    if isinstance(stmt, cst.SimpleStatementLine) and len(stmt.body) == 1 and isinstance(stmt.body[0], cst.Assign):
+                        targets = stmt.body[0].targets
+                        if len(targets) == 1 and isinstance(targets[0].target, cst.Name) and targets[0].target.value in removable:
+                            return None
+                    return stmt
+
+                body = _splice_body(updated.body.body, drop)
+                if len(body) == len(updated.body.body):
+                    return updated  # remaining key assignments are nested; leave them
+                updated = updated.with_changes(body=updated.body.with_changes(body=body or [cst.SimpleStatementLine(body=[cst.Pass()])]))
 
         def leave_Module(self, original, updated):
-            if not self.mutated_functions:
+            if not self.rewritten:
                 return updated
-            still_used = {n.id for n in ast.walk(ast.parse(updated.code)) if isinstance(n, ast.Name)}
-            unused_rsa = {a for a in self.rsa_aliases if a not in still_used}
+            used = {n.id for n in ast.walk(ast.parse(updated.code)) if isinstance(n, ast.Name)}
+            unused = _unused_crypto_aliases(self.mod, used)
 
             def alias_local(alias):
                 if alias.asname is not None:
                     return alias.asname.name.value
                 return get_full_name_for_node(alias.name)
 
-            def strip_rsa_import(stmt):
+            def strip(stmt):
                 if not (isinstance(stmt, cst.SimpleStatementLine) and len(stmt.body) == 1):
                     return stmt
                 imp = stmt.body[0]
                 if isinstance(imp, cst.ImportFrom):
-                    if imp.relative or isinstance(imp.names, cst.ImportStar) or get_full_name_for_node(imp.module) != ASYMMETRIC_PKG:
+                    if imp.relative or isinstance(imp.names, cst.ImportStar) or imp.module is None:
                         return stmt
-                elif not isinstance(imp, cst.Import):
+                    if not _is_crypto_import_module(get_full_name_for_node(imp.module)):
+                        return stmt
+                    names = [a for a in imp.names if alias_local(a) not in unused]
+                elif isinstance(imp, cst.Import):
+                    names = [a for a in imp.names if not (a.asname is not None and alias_local(a) in unused)]
+                else:
                     return stmt
-                names = [a for a in imp.names if alias_local(a) not in unused_rsa]
                 if len(names) == len(imp.names):
                     return stmt
                 if not names:
@@ -1115,7 +1345,7 @@ if cst is not None:
                 names[-1] = names[-1].with_changes(comma=cst.MaybeSentinel.DEFAULT)
                 return stmt.with_changes(body=[imp.with_changes(names=names)])
 
-            body = _splice_body(updated.body, strip_rsa_import)
+            body = _splice_body(updated.body, strip)
             already = any(
                 isinstance(s, cst.SimpleStatementLine)
                 and isinstance(s.body[0], cst.ImportFrom)
@@ -1130,42 +1360,97 @@ if cst is not None:
                         break
                     small = s.body[0]
                     is_doc = i == 0 and isinstance(small, cst.Expr) and isinstance(small.value, (cst.SimpleString, cst.ConcatenatedString))
-                    is_future = (
-                        isinstance(small, cst.ImportFrom) and small.module is not None and get_full_name_for_node(small.module) == "__future__"
-                    )
-                    if not (is_doc or is_future):
+                    if not (is_doc or isinstance(small, (cst.Import, cst.ImportFrom))):
                         break
-                    insert_at = i + 1
+                    insert_at = i + 1  # after the module's leading docstring/import block
                 body.insert(insert_at, cst.parse_statement(ENVELOPE_IMPORT + "\n"))
             return updated.with_changes(body=body)
 
 
-def mutate_source(source: str, filename: str, sinks: dict[str, dict], crypto_aliases: dict[str, str], prefer_cst: bool = True):
-    """Return (new_source or None, mutated_functions, skipped, rewriter_name)."""
+def _summarise(rewritten: list[tuple[str, str]]) -> list[str]:
+    counts: dict[str, dict[str, int]] = {}
+    for where, op in rewritten:
+        counts.setdefault(where, {}).setdefault(op, 0)
+        counts[where][op] += 1
+    return [f"{where} ({', '.join(f'{op} x{n}' for op, n in sorted(ops.items()))})" for where, ops in counts.items()]
+
+
+def mutate_source(source: str, filename: str, mod: _Module | None = None, prefer_cst: bool = True):
+    """Return (new_source or None, rewritten_summary, skipped, rewriter_name)."""
+    mod = mod or module_context(source, filename)
+    if not has_rewritable_calls(mod):
+        return None, [], [], "libcst" if (prefer_cst and cst is not None) else "ast"
     if prefer_cst and cst is not None:
-        mutator = CSTMutator(sinks, crypto_aliases)
-        new_source = cst.parse_module(source).visit(mutator).code
+        module = cst.parse_module(source)
+        mutator = CSTMutator(mod, module)
+        new_source = module.visit(mutator).code
         rewriter = "libcst"
     else:
-        mutator = ASTMutator(sinks, crypto_aliases)
+        mutator = ASTMutator(mod)
         tree = mutator.visit(ast.parse(source, filename=filename))
         ast.fix_missing_locations(tree)
         new_source = ast.unparse(tree) + "\n"
         rewriter = "ast"
-    if not mutator.mutated_functions:
-        return None, [], mutator.skipped, rewriter
+    if not mutator.rewritten:
+        return None, [], [], rewriter
     compile(new_source, filename, "exec")
-    return new_source, mutator.mutated_functions, mutator.skipped, rewriter
+    return new_source, _summarise(mutator.rewritten), [], rewriter
+
+
+def review_notes(mod: _Module) -> list[str]:
+    """Encrypt sites whose RSA key is chosen by the caller (a parameter or an attribute).
+
+    The rewrite encrypts to the single ML-KEM key configured for the deployment, which is right for
+    data-at-rest pipelines but changes behaviour where code encrypts *to a particular recipient's* key
+    (key transport between parties). Those sites are listed for human review.
+    """
+    notes = []
+    for node in ast.walk(mod.tree):
+        found = rsa_operation(node, mod)
+        if not found or found[0] != "encrypt":
+            continue
+        recv = node.func.value
+        root = recv
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        scope = mod.parents.get(node)
+        while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = mod.parents.get(scope)
+        params = _params(scope) if scope is not None else []
+        local_keys = _key_names(scope, mod) if scope is not None else set()
+        if isinstance(recv, ast.Name) and recv.id in local_keys:
+            continue  # key generated in the same function: nothing outside depends on the recipient
+        fn = scope.name if scope is not None else "<module>"
+        origin = "a parameter" if isinstance(root, ast.Name) and root.id in params else (
+            "an attribute" if isinstance(recv, ast.Attribute) else "loaded or created outside this call"
+        )
+        notes.append(
+            f"{mod.relpath}:{node.lineno} {fn}(): encrypted to RSA key `{ast.unparse(recv)}` ({origin}); "
+            "the rewrite encrypts to the deployment's ML-KEM key instead. Confirm this is data-at-rest, not per-recipient key transport."
+        )
+    return notes
+
+
+def plan_rewrites(tracker: TaintTracker) -> list[dict]:
+    """What a sweep would rewrite, without touching files (for --dry-run)."""
+    plan = []
+    for name in sorted(tracker.modules):
+        mod = tracker.modules[name]
+        ops = [rsa_operation(n, mod) for n in ast.walk(mod.tree)]
+        counts = {op: sum(1 for o in ops if o and o[0] == op) for op in ("encrypt", "decrypt")}
+        if any(counts.values()):
+            plan.append({"file": mod.relpath, "encrypt": counts["encrypt"], "decrypt": counts["decrypt"], "review": review_notes(mod)})
+    return plan
 
 
 def mutate_repo(tracker: TaintTracker, backup_dir: str | None = None, prefer_cst: bool = True) -> list[dict]:
     results = []
-    by_module: dict[str, dict[str, dict]] = {}
-    for (mod_name, qualname), sink in sorted(tracker.sinks.items()):
-        by_module.setdefault(mod_name, {})[qualname] = sink
-    for mod_name, sinks in by_module.items():
-        mod = tracker.modules[mod_name]
-        new_source, mutated, skipped, rewriter = mutate_source(mod.source, mod.relpath, sinks, mod.crypto_aliases, prefer_cst)
+    for name in sorted(tracker.modules):
+        mod = tracker.modules[name]
+        if not has_rewritable_calls(mod):
+            continue
+        notes = review_notes(mod)
+        new_source, mutated, skipped, rewriter = mutate_source(mod.source, mod.relpath, mod, prefer_cst)
         if new_source is not None:
             path = os.path.join(tracker.repo, mod.relpath)
             if backup_dir:
@@ -1173,9 +1458,9 @@ def mutate_repo(tracker: TaintTracker, backup_dir: str | None = None, prefer_cst
                 os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
                 if not os.path.exists(dest):
                     shutil.copy2(path, dest)
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(new_source)
-        results.append({"file": mod.relpath, "mutated": mutated, "skipped": skipped, "rewriter": rewriter})
+            with open(path, "wb") as fh:  # binary: keep the file's own line endings (and BOM, if it had one)
+                fh.write((b"\xef\xbb\xbf" if getattr(mod, "bom", False) else b"") + new_source.encode("utf-8"))
+        results.append({"file": mod.relpath, "mutated": mutated, "skipped": skipped, "rewriter": rewriter, "review": notes if new_source else []})
     return results
 
 

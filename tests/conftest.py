@@ -13,14 +13,15 @@ FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-# Standard RSA helper used by most taint/DDL tests.
+# Standard RSA helper used by most taint/DDL tests: encrypts its input with RSA-OAEP.
 CRYPTO_UTILS = """\
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 def encrypt_pii(data_string):
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_key = private_key.public_key()
-    return b"encrypted_payload"
+    return public_key.encrypt(data_string.encode(), padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
 """
 
 
