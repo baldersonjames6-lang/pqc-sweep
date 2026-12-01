@@ -1,0 +1,18 @@
+[project]
+name = "pqc-sweep"
+version = "0.1.0"
+description = "Config-time PQC sweep for Python data pipelines: taint-tracked CBOM, DDL migration, ML-KEM-768 envelope rewrite."
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+authors = [{ name = "James Balderson" }]
+dependencies = []  # the scanner/CLI is stdlib-only
+
+[project.optional-dependencies]
+runtime = ["cryptography>=46"]          # needed by the injected pqc_envelope.py (ML-KEM-768)
+cst = ["libcst>=1.1"]                    # comment-preserving rewrites
+dev = ["pytest>=8", "pandas>=2", "sqlalchemy>=2", "cyclonedx-python-lib[json-validation]>=8", "libcst>=1.1", "cryptography>=46", "pgserver>=0.1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

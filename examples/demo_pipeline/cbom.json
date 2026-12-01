@@ -1,0 +1,83 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:a16ac047-f34c-5e40-a0e7-bc360edcaf1c",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "pqc-sweep",
+          "version": "0.1.0"
+        }
+      ]
+    },
+    "component": {
+      "type": "application",
+      "bom-ref": "application/demo_pipeline",
+      "name": "demo_pipeline"
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/algorithm/rsa-2048",
+      "name": "RSA-2048",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen"
+          ],
+          "nistQuantumSecurityLevel": 0,
+          "primitive": "pke",
+          "parameterSetIdentifier": "2048",
+          "classicalSecurityLevel": 112
+        },
+        "oid": "1.2.840.113549.1.1.1"
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crypto_utils.py",
+            "line": 5,
+            "additionalContext": "rsa.generate_private_key(public_exponent=65537, key_size=2048)"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "pqc-sweep:quantum-vulnerable",
+          "value": "true"
+        },
+        {
+          "name": "pqc-sweep:remediation",
+          "value": "pqc_envelope.QuantumSafeHybridEnvelope (ML-KEM-768 + AES-256-GCM, RSA-OAEP legacy read)"
+        },
+        {
+          "name": "pqc-sweep:taint-flow",
+          "value": "PQC-001 main_pipeline.py:14 df['client_email'] -> crypto_utils.encrypt_pii(data_string) -> df['secure_email']"
+        },
+        {
+          "name": "pqc-sweep:taint-origin",
+          "value": "PQC-001 pd.DataFrame({'client_email': ['<redacted>']})"
+        },
+        {
+          "name": "pqc-sweep:db-sink",
+          "value": "PQC-001 client_secure_vault.secure_email <- main_pipeline.py:18 pandas.to_sql"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "application/demo_pipeline",
+      "dependsOn": [
+        "crypto/algorithm/rsa-2048"
+      ]
+    }
+  ]
+}
