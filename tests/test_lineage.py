@@ -16,7 +16,7 @@ HEAD = (
 
 
 def _writes(scan, body: str, extra: dict | None = None):
-    files = {"crypto_utils.py": CRYPTO_UTILS, "main.py": HEAD + "".join(f"    {l}\n" for l in body.strip().splitlines())}
+    files = {"crypto_utils.py": CRYPTO_UTILS, "main.py": HEAD + "".join(f"    {line}\n" for line in body.strip().splitlines())}
     files.update(extra or {})
     _, findings = scan(files)
     return findings[0]["db_writes"]

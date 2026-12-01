@@ -1,7 +1,6 @@
-"""AST/CST mutation: comment preservation, fallback warning, safety reverts, idempotency."""
+"""Rewriting: call-site rules, comment preservation, fallback warning, safety (never touch key generation), idempotency."""
 from __future__ import annotations
 
-import ast
 import subprocess
 import sys
 
@@ -10,6 +9,8 @@ import pytest
 import pqc_engine
 from pqc_engine import TaintTracker, mutate_repo, mutate_source
 from tests.conftest import ROOT
+
+ENVELOPE_IMPORT = "from pqc_envelope import QuantumSafeHybridEnvelope, load_mlkem_private_key, load_mlkem_public_key"
 
 COMMENTED = '''\
 """Crypto helpers."""
@@ -37,19 +38,58 @@ def untouched():
     return 42
 '''
 
+# Real-world shapes (taken from public repos): keys passed in, keys on self, padding in a variable,
+# PKCS1v15, key generation helpers and signatures that must NOT be rewritten.
+REALISTIC = '''\
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 
-def _sinks(repo):
+OAEP = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+
+
+def asym_encrypt(public_key, message):
+    """Use public_key to encrypt message."""
+    return public_key.encrypt(message, OAEP)
+
+
+def asym_decrypt(private_key, encrypted):
+    return private_key.decrypt(encrypted, padding=OAEP)
+
+
+class Vault:
+    def __init__(self, public_key, private_key):
+        self.public_key = public_key
+        self.private_key = private_key
+
+    def seal(self, data):
+        return self.public_key.encrypt(data, PKCS1v15())
+
+    def open(self, blob):
+        return self.private_key.decrypt(blob, PKCS1v15())
+
+
+def generate_keys(key_size=2048):
+    """Key generation helper: must be left exactly as is."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
+    return private_key, private_key.public_key()
+
+
+def sign(private_key, data):
+    return private_key.sign(data, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH), hashes.SHA256())
+'''
+
+
+def _mod(repo, name="crypto_utils"):
     tracker = TaintTracker(repo)
     tracker.scan()
-    mod = tracker.modules["crypto_utils"]
-    return tracker, mod, {q: s for (m, q), s in tracker.sinks.items() if m == "crypto_utils"}
+    return tracker, tracker.modules[name]
 
 
 def test_libcst_preserves_comments(make_repo):
-    repo = make_repo({"crypto_utils.py": COMMENTED})
-    _, mod, sinks = _sinks(repo)
-    new, mutated, skipped, rewriter = mutate_source(mod.source, mod.relpath, sinks, mod.crypto_aliases, prefer_cst=True)
-    assert rewriter == "libcst" and mutated == ["encrypt_pii"] and skipped == []
+    _, mod = _mod(make_repo({"crypto_utils.py": COMMENTED}))
+    new, mutated, skipped, rewriter = mutate_source(mod.source, mod.relpath, mod, prefer_cst=True)
+    assert rewriter == "libcst" and mutated == ["encrypt_pii (encrypt x1)"] and skipped == []
     for comment in (
         "# Developer note: keep this import block tidy",
         "# Generate the key pair (legacy)",
@@ -60,23 +100,74 @@ def test_libcst_preserves_comments(make_repo):
     ):
         assert comment in new, comment
     assert '"""Crypto helpers."""' in new
-    assert "rsa." not in new and "import padding\n" in new  # rsa alias dropped, padding kept
-    assert "QuantumSafeHybridEnvelope().encrypt(data_string.encode(), load_mlkem_public_key())" in new
-    # envelope import lands after the docstring and __future__ import
+    assert "rsa" not in new and "padding" not in new  # unused rsa/padding imports dropped
+    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data_string.encode(), load_mlkem_public_key())" in new
+    assert "generate_private_key" not in new and "public_key()" not in new.replace("load_mlkem_public_key()", "")
     lines = new.splitlines()
-    assert lines.index("from __future__ import annotations") < lines.index(
-        "from pqc_envelope import QuantumSafeHybridEnvelope, load_mlkem_public_key"
-    )
+    assert lines.index("from __future__ import annotations") < lines.index(ENVELOPE_IMPORT)
     compile(new, "crypto_utils.py", "exec")
 
 
 def test_ast_fallback_drops_comments_but_is_valid(make_repo):
-    repo = make_repo({"crypto_utils.py": COMMENTED})
-    _, mod, sinks = _sinks(repo)
-    new, mutated, _, rewriter = mutate_source(mod.source, mod.relpath, sinks, mod.crypto_aliases, prefer_cst=False)
-    assert rewriter == "ast" and mutated == ["encrypt_pii"]
+    _, mod = _mod(make_repo({"crypto_utils.py": COMMENTED}))
+    new, mutated, _, rewriter = mutate_source(mod.source, mod.relpath, mod, prefer_cst=False)
+    assert rewriter == "ast" and mutated == ["encrypt_pii (encrypt x1)"]
     assert "# Generate the key pair" not in new
-    assert "QuantumSafeHybridEnvelope().encrypt(data_string.encode(), load_mlkem_public_key())" in new
+    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data_string.encode(), load_mlkem_public_key())" in new
+    assert "generate_private_key" not in new
+    compile(new, "crypto_utils.py", "exec")
+
+
+@pytest.mark.parametrize("prefer_cst", [True, False])
+def test_realistic_call_sites(make_repo, prefer_cst):
+    _, mod = _mod(make_repo({"crypto_utils.py": REALISTIC}))
+    new, mutated, _, _ = mutate_source(mod.source, mod.relpath, mod, prefer_cst=prefer_cst)
+    assert sorted(mutated) == sorted(
+        ["asym_encrypt (encrypt x1)", "asym_decrypt (decrypt x1)", "Vault.seal (encrypt x1)", "Vault.open (decrypt x1)"]
+    )
+    norm = new.replace('"', "'")
+    assert "QuantumSafeHybridEnvelope().encrypt_bytes(message, load_mlkem_public_key())" in norm
+    assert "QuantumSafeHybridEnvelope().decrypt(encrypted, {'mlkem': load_mlkem_private_key, 'rsa': private_key}, legacy_padding=OAEP)" in norm
+    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data, load_mlkem_public_key())" in norm
+    assert "QuantumSafeHybridEnvelope().decrypt(blob, {'mlkem': load_mlkem_private_key, 'rsa': self.private_key}, legacy_padding=PKCS1v15())" in norm
+    # key generation helper and signatures untouched; padding still imported because OAEP/PSS still use it
+    assert "private_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)" in new
+    assert "private_key.public_key()" in new  # (ast fallback re-renders the tuple with parentheses)
+    assert "private_key.sign(data, padding.PSS(" in new
+    assert "from cryptography.hazmat.primitives.asymmetric import padding, rsa" in new
+    compile(new, "crypto_utils.py", "exec")
+
+
+@pytest.mark.parametrize("prefer_cst", [True, False])
+def test_key_generation_only_is_never_rewritten(make_repo, prefer_cst):
+    src = (
+        "from cryptography.hazmat.primitives.asymmetric import rsa\n\n"
+        "def generate_tls_key(self_signed=True):\n"
+        "    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n"
+        "    save(private_key)\n"
+        "    return private_key\n"
+    )
+    _, mod = _mod(make_repo({"crypto_utils.py": src}))
+    new, mutated, skipped, _ = mutate_source(mod.source, mod.relpath, mod, prefer_cst=prefer_cst)
+    assert new is None and mutated == [] and skipped == []
+
+
+def test_key_still_used_after_rewrite_is_kept(make_repo):
+    src = (
+        "from cryptography.hazmat.primitives import hashes\n"
+        "from cryptography.hazmat.primitives.asymmetric import padding, rsa\n\n"
+        "def roundtrip(data):\n"
+        "    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n"
+        "    public_key = private_key.public_key()\n"
+        "    oaep = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)\n"
+        "    ct = public_key.encrypt(data, oaep)\n"
+        "    return private_key.decrypt(ct, oaep)\n"
+    )
+    _, mod = _mod(make_repo({"crypto_utils.py": src}))
+    new, mutated, _, _ = mutate_source(mod.source, mod.relpath, mod, prefer_cst=True)
+    assert mutated == ["roundtrip (decrypt x1, encrypt x1)"]
+    assert "private_key = rsa.generate_private_key(" in new  # still the RSA fallback key for decrypt
+    assert "public_key = private_key.public_key()" not in new  # no longer used
     compile(new, "crypto_utils.py", "exec")
 
 
@@ -96,29 +187,14 @@ def test_cli_reports_libcst(demo_repo):
     assert "[libcst, comments preserved]" in out.stdout
     src = open(f"{demo_repo}/crypto_utils.py").read()
     assert "# This is the cryptographic sink our engine needs to find" in src
-    assert "# Mocking the return for the sake of the AST" in src
-
-
-@pytest.mark.parametrize("prefer_cst", [True, False])
-def test_reverts_when_key_still_used(make_repo, prefer_cst):
-    src = (
-        "from cryptography.hazmat.primitives.asymmetric import rsa\n\n"
-        "def encrypt_pii(data):\n"
-        "    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n"
-        "    save(private_key)\n"
-        "    return data\n"
-    )
-    repo = make_repo({"crypto_utils.py": src})
-    _, mod, sinks = _sinks(repo)
-    new, mutated, skipped, _ = mutate_source(mod.source, mod.relpath, sinks, mod.crypto_aliases, prefer_cst=prefer_cst)
-    assert new is None and mutated == []
-    assert skipped and "still references private_key" in skipped[0]
+    assert "# RSA-OAEP encrypt the value and store it as base64 text" in src
+    assert "# Downstream readers decrypt with the RSA private key" in src
 
 
 @pytest.mark.parametrize("prefer_cst", [True, False])
 def test_second_run_is_noop(make_repo, prefer_cst):
     repo = make_repo({"crypto_utils.py": COMMENTED})
-    tracker, _, _ = _sinks(repo)
+    tracker, _ = _mod(repo)
     mutate_repo(tracker, prefer_cst=prefer_cst)
     first = open(f"{repo}/crypto_utils.py").read()
     tracker2 = TaintTracker(repo)
@@ -133,13 +209,23 @@ def test_same_named_method_not_mutated(make_repo):
         "\n\nclass Other:\n"
         "    def encrypt_pii(self, value):\n"
         "        # unrelated method with the same name\n"
-        "        return value\n"
+        "        return value.encrypt()\n"
     )
-    repo = make_repo({"crypto_utils.py": src})
-    _, mod, sinks = _sinks(repo)
-    new, mutated, _, _ = mutate_source(mod.source, mod.relpath, sinks, mod.crypto_aliases, prefer_cst=True)
-    assert mutated == ["encrypt_pii"]
-    assert "        return value\n" in new and "# unrelated method with the same name" in new
+    _, mod = _mod(make_repo({"crypto_utils.py": src}))
+    new, mutated, _, _ = mutate_source(mod.source, mod.relpath, mod, prefer_cst=True)
+    assert mutated == ["encrypt_pii (encrypt x1)"]
+    assert "        return value.encrypt()\n" in new and "# unrelated method with the same name" in new
+
+
+def test_non_rsa_encrypt_calls_ignored(make_repo):
+    src = (
+        "from cryptography.fernet import Fernet\n"
+        "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n\n"
+        "def sym(key, nonce, data):\n"
+        "    return Fernet(key).encrypt(data), AESGCM(key).encrypt(nonce, data, None)\n"
+    )
+    tracker, mod = _mod(make_repo({"crypto_utils.py": src}))
+    assert tracker.assets == [] and mutate_repo(tracker) == []
 
 
 def test_ecc_is_reported_not_mutated(make_repo):
@@ -147,13 +233,11 @@ def test_ecc_is_reported_not_mutated(make_repo):
         "from cryptography.hazmat.primitives.asymmetric import ec\n\n"
         "def sign(data):\n"
         "    key = ec.generate_private_key(ec.SECP256R1())\n"
-        "    return key.sign(data, None)\n"
+        "    return key.sign(data, ec.ECDSA(None))\n"
     )
-    repo = make_repo({"signer.py": src})
-    tracker = TaintTracker(repo)
-    tracker.scan()
+    tracker, _ = _mod(make_repo({"signer.py": src}), "signer")
     assert tracker.assets[0]["algorithm"] == "ECC" and tracker.assets[0]["curve"] == "SECP256R1"
-    assert mutate_repo(tracker) == [{"file": "signer.py", "mutated": [], "skipped": [], "rewriter": "libcst"}]
+    assert mutate_repo(tracker) == []
 
 
 def test_libcst_flag_reflects_import():

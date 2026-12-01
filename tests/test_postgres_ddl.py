@@ -48,8 +48,8 @@ def test_migration_file_uses_do_blocks_for_postgres(scan, tmp_path):
     assert len(result["statements"]) == 1 and result["statements"][0].startswith("DO $pqc$")
     assert sql.count("DO $pqc$") == 1
     # every executable ALTER sits inside the guard
-    executable = [l for l in sql.splitlines() if l.strip().startswith("ALTER TABLE")]
-    assert executable and all(l.startswith("        ") for l in executable)
+    executable = [ln for ln in sql.splitlines() if ln.strip().startswith("ALTER TABLE")]
+    assert executable and all(ln.startswith("        ") for ln in executable)
 
 
 def test_other_dialects_unchanged(scan, tmp_path):

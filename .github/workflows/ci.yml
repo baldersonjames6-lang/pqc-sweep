@@ -14,6 +14,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint-build:
+    name: lint + package build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Lint
+        run: |
+          python -m pip install --upgrade pip ruff build twine
+          ruff check .
+      - name: Build sdist and wheel
+        run: python -m build
+      - name: Check distribution metadata
+        run: twine check --strict dist/*
+      - name: Install the wheel and run the CLI
+        run: |
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/pip install dist/*.whl
+          /tmp/wheel-env/bin/pqc-sweep --version
+          cp -r tests/fixtures/demo_pipeline "$RUNNER_TEMP/demo"
+          /tmp/wheel-env/bin/pqc-sweep --repo "$RUNNER_TEMP/demo" --dry-run --strict
+
   test:
     name: pytest (Python ${{ matrix.python-version }}, PostgreSQL 16)
     runs-on: ubuntu-latest

@@ -6,7 +6,7 @@ import os
 import shutil
 import sys
 
-from pqc_engine import DIALECTS, TaintTracker, cst_available, generate_ddl_diff, mutate_repo
+from pqc_engine import DIALECTS, TOOL_VERSION, TaintTracker, cst_available, generate_ddl_diff, mutate_repo, plan_rewrites
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -19,6 +19,7 @@ def _display(path: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pqc-sweep", description="Config-time PQC sweep for Python data pipelines.")
     parser.add_argument("--repo", required=True, help="target repository directory")
+    parser.add_argument("--version", action="version", version=f"pqc-sweep {TOOL_VERSION}")
     parser.add_argument("--dialect", choices=DIALECTS, default="postgresql", help="SQL dialect for migration.sql")
     parser.add_argument("--max-plaintext-bytes", type=int, default=320, help="largest plaintext stored per column (DDL sizing)")
     parser.add_argument("--dry-run", action="store_true", help="write CBOM and DDL only; do not modify source files")
@@ -39,6 +40,9 @@ def main(argv: list[str] | None = None) -> int:
     cbom_path = os.path.join(repo, "cbom.json")
     cbom = tracker.write_cbom(cbom_path)
     print(f"   scanned {len(tracker.modules)} module(s); {len(tracker.assets)} quantum-vulnerable asset(s); {len(findings)} taint flow(s)")
+    if tracker.skipped_files:
+        print(f"   ⚠️  {len(tracker.skipped_files)} file(s) could not be parsed and were skipped: {', '.join(tracker.skipped_files[:5])}"
+              + (" ..." if len(tracker.skipped_files) > 5 else ""))
     for f in findings:
         print(f"   {f['id']} {TaintTracker.flow_text(f)}")
         for w in f["db_writes"]:
@@ -55,6 +59,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"   ⚠️  UNRESOLVED {msg}")
 
     if args.dry_run:
+        for item in plan_rewrites(tracker):
+            print(f"   WOULD REWRITE {item['file']}: encrypt x{item['encrypt']}, decrypt x{item['decrypt']}")
+            for note in item["review"]:
+                print(f"   REVIEW  {note}")
         print("   dry run: source files left unchanged")
         return 2 if args.strict and ddl["unresolved"] else 0
 
@@ -75,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"   MUTATED {result['file']}: {', '.join(result['mutated'])} [{result['rewriter']}, {note}]")
         for skipped in result["skipped"]:
             print(f"   SKIPPED {result['file']}: {skipped} (manual review)")
+        for note in result.get("review", []):
+            print(f"   REVIEW  {note}")
 
     print("✅ Transpilation complete. CBOM, SQL DDL, and Quantum-Safe Code generated.")
     return 2 if args.strict and ddl["unresolved"] else 0

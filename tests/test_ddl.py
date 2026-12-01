@@ -87,7 +87,7 @@ def test_dynamic_table_name_is_unresolved_not_guessed(scan, tmp_path):
     _, result, sql = _ddl(scan, tmp_path, files)
     assert result["alters"] == []
     assert len(result["unresolved"]) == 1 and "dynamic" in result["unresolved"][0]
-    assert "ALTER TABLE" not in "\n".join(l for l in sql.splitlines() if not l.startswith("--"))
+    assert "ALTER TABLE" not in "\n".join(ln for ln in sql.splitlines() if not ln.startswith("--"))
     assert "BEGIN;" not in sql
 
 
