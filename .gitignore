@@ -16,3 +16,8 @@ __pycache__/
 # key material must never be committed
 *.key
 *.seed
+
+# packaging build output
+*.egg-info/
+build/
+dist/

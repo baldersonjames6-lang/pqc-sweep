@@ -1,7 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "pqc-sweep"
 version = "0.1.0"
 description = "Config-time PQC sweep for Python data pipelines: taint-tracked CBOM, DDL migration, ML-KEM-768 envelope rewrite."
+readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
 authors = [{ name = "James Balderson" }]
@@ -10,7 +15,17 @@ dependencies = []  # the scanner/CLI is stdlib-only
 [project.optional-dependencies]
 runtime = ["cryptography>=46"]          # needed by the injected pqc_envelope.py (ML-KEM-768)
 cst = ["libcst>=1.1"]                    # comment-preserving rewrites
-dev = ["pytest>=8", "pandas>=2", "sqlalchemy>=2", "cyclonedx-python-lib[json-validation]>=8", "libcst>=1.1", "cryptography>=46", "pgserver>=0.1"]
+dev = ["pytest>=8", "pandas>=2", "sqlalchemy>=2", "cyclonedx-python-lib[json-validation]>=8", "libcst>=1.1", "cryptography>=46"]
+pg-embedded = ["pgserver>=0.1"]          # optional: embedded PostgreSQL for local integration tests
+
+[project.scripts]
+pqc-sweep = "pqc_cli:main"
+
+[project.urls]
+Homepage = "https://github.com/baldersonjames6-lang/pqc-sweep"
+
+[tool.setuptools]
+py-modules = ["pqc_cli", "pqc_engine", "pqc_envelope"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
