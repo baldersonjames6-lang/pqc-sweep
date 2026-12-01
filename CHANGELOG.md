@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. This project uses [Semantic Versioning](https://semver.org/); while it is 0.x, minor versions may change behaviour.
 
+## [Unreleased]
+
+### Changed
+- README: `pip install pqc-sweep` quickstart and PyPI badge (0.2.0 is on PyPI); links are absolute so they work on the PyPI page.
+
 ## [0.2.0] - 2026-12-01
 
 Hardening after testing against 10 public repositories (see [docs/real-world-validation.md](docs/real-world-validation.md)).

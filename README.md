@@ -1,6 +1,7 @@
 # **PQC-Sweep: Config-Time Cryptographic Agility for Data Pipelines**
 
 [![CI](https://github.com/baldersonjames6-lang/pqc-sweep/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baldersonjames6-lang/pqc-sweep/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/pqc-sweep)](https://pypi.org/project/pqc-sweep/)
 ![status: early preview](https://img.shields.io/badge/status-early%20preview-orange)
 ![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)
 
@@ -8,7 +9,7 @@
 
 PQC-Sweep is a deterministic, rule-based rewriter for Python code. It never guesses: the same repository always produces the same CBOM, the same SQL and the same rewritten code, and every change is an ordinary git diff you can review.
 
-> **Status: early preview (v0.2).** It has been tested against 10 public repositories (see [real-world validation](docs/real-world-validation.md)). The envelope's cryptography has **not** been independently audited. Read [Scope and limits](#scope-and-limits) before using it on production code.
+> **Status: early preview (v0.2).** It has been tested against 10 public repositories (see [real-world validation](https://github.com/baldersonjames6-lang/pqc-sweep/blob/main/docs/real-world-validation.md)). The envelope's cryptography has **not** been independently audited. Read [Scope and limits](#scope-and-limits) before using it on production code.
 
 ---
 
@@ -86,6 +87,16 @@ PQC-Sweep uses **Semantic Crypto-Refactoring** instead. That means fixed rules a
 4. **Rewritten source**: originals are backed up to `.pqc_sweep/backup/`. `--dry-run` shows the plan without touching anything.
 
 ## Quickstart
+
+```bash
+pip install pqc-sweep                                   # Python 3.9+; installs the pqc-sweep command
+pqc-sweep --repo path/to/your/etl --dry-run --strict    # report and plan only: CBOM + DDL + what would be rewritten
+pqc-sweep --repo path/to/your/etl                       # full sweep (originals backed up to .pqc_sweep/backup/)
+```
+
+The rewritten code needs `cryptography` (with ML-KEM support) in the target project: `pip install "pqc-sweep[runtime]"` or add `cryptography>=46` to its requirements.
+
+**From source** (to run the tests or the bundled demo):
 
 ```bash
 git clone https://github.com/baldersonjames6-lang/pqc-sweep && cd pqc-sweep
@@ -187,7 +198,7 @@ $pqc$;
 - every rewritten file still compiles;
 - no key-generation helper modified.
 
-The method, pinned commits and the bugs this found are in [docs/real-world-validation.md](docs/real-world-validation.md).
+The method, pinned commits and the bugs this found are in [docs/real-world-validation.md](https://github.com/baldersonjames6-lang/pqc-sweep/blob/main/docs/real-world-validation.md).
 
 ## Scope and limits
 
@@ -201,8 +212,8 @@ The method, pinned commits and the bugs this found are in [docs/real-world-valid
 
 ## Contributing and security
 
-Bug reports, especially **missed crypto (false negatives)** and **wrong rewrites**, are the most valuable contribution. See [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+Bug reports, especially **missed crypto (false negatives)** and **wrong rewrites**, are the most valuable contribution. See [CONTRIBUTING.md](https://github.com/baldersonjames6-lang/pqc-sweep/blob/main/CONTRIBUTING.md). Please report vulnerabilities privately as described in [SECURITY.md](https://github.com/baldersonjames6-lang/pqc-sweep/blob/main/SECURITY.md).
 
 ## License
 
-Apache License 2.0. Copyright 2026 James Balderson. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. Copyright 2026 James Balderson. See [LICENSE](https://github.com/baldersonjames6-lang/pqc-sweep/blob/main/LICENSE) and [NOTICE](https://github.com/baldersonjames6-lang/pqc-sweep/blob/main/NOTICE).
