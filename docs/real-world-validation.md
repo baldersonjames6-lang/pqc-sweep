@@ -30,6 +30,7 @@ The fixtures in `tests/` are synthetic. To see how PQC-Sweep behaves on code it 
 | noatgnu/curtain-utils | 7ef967c | 9 | 2 | 1 | 0 | 0 |
 | **Total** | | **2,272** | **61** | **20** | **17** | **0** |
 
+- **Re-run on v0.3.0 (hybrid X-Wing envelope):** identical assets and rewritten call sites for all 10 repositories, 0 compile errors; rewrites now call `load_pqc_public_key()` / `load_pqc_private_key`.
 - Scan time was under 0.2 s per repository, except the 2,194-file monorepo at about 8 s.
 - Key-generation helpers (TLS certificate generation, `generate_keys()` factories, key-pair writers) were reported in the CBOM and left unchanged.
 - The one removed `generate_private_key` line (LaraujoM) was an ephemeral key used only by the encrypt call it fed, which was rewritten.
@@ -44,7 +45,7 @@ Running v0.1.0 on the same repositories exposed problems the synthetic tests had
 4. **Return types changed.** v0.1's envelope returned `str` where RSA returned `bytes`, which breaks callers that base64-encode the result. v0.2 rewrites to `encrypt_bytes`, which returns `bytes`.
 5. **CRLF files were rewritten wholesale.** Reading in text mode normalised Windows line endings, so a 10-line change showed up as a 495-line diff. v0.2 reads and writes bytes and preserves line endings, and a BOM if present.
 6. **Newer syntax was skipped without warning.** A file using `match` couldn't be parsed by the Python 3.9 running the scan, and it vanished from the report. v0.2 lists every file it could not parse, and the README says to run on the newest Python your code targets.
-7. **Encrypting to a specific recipient.** Several repositories encrypt symmetric keys *to a particular party's* RSA key (key transport). Switching those to the deployment's single ML-KEM key changes who can decrypt. v0.2 prints a `REVIEW` line for every encrypt site whose key isn't generated locally, and the README explains why.
+7. **Encrypting to a specific recipient.** Several repositories encrypt symmetric keys *to a particular party's* RSA key (key transport). Switching those to the deployment's single post-quantum key changes who can decrypt. v0.2 prints a `REVIEW` line for every encrypt site whose key isn't generated locally, and the README explains why.
 
 ## Known gaps seen in the sample
 

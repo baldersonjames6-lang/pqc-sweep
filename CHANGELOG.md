@@ -4,6 +4,20 @@ All notable changes to this project are documented here. This project uses [Sema
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
+Positioning: the last mile of post-quantum migration for data engineering (pandas lineage → idempotent column widening → dual-read envelope), alongside broad scanners such as IBM CBOMkit.
+
+### Changed
+- **Hybrid envelope.** `pqc_envelope.py` now uses **X-Wing** (X25519 + ML-KEM-768, draft-connolly-cfrg-xwing-kem-11) instead of ML-KEM-768 alone. New format `pqc:v2:xwing` / binary magic `PQC\x02`. Keys: 1216-byte public key and 32-byte private seed in `PQC_XWING_PUBLIC_KEY` / `PQC_XWING_PRIVATE_KEY`.
+- **Rewrites** now call `load_pqc_public_key()` and pass `{'pqc': load_pqc_private_key, 'rsa': <key>}` on decrypt.
+- **Column sizing.** The hybrid ciphertext is 32 bytes longer, so `VARCHAR(2048)` now fits plaintexts up to 374 bytes (default `--max-plaintext-bytes 320` is unchanged).
+- **README** repositioned around the data-pipeline wedge, with a comparison to broad CBOM scanners.
+
+### Added
+- X-Wing conformance tests against the draft's published key-generation and decapsulation vectors.
+- Backward compatibility: v1 (`pqc:v1:mlkem768`) values from 0.2 still decrypt with the ML-KEM key passed as `'mlkem'`; 0.2-rewritten call sites keep working and emit a `DeprecationWarning`.
+
 ### Changed
 - README: `pip install pqc-sweep` quickstart and PyPI badge (0.2.0 is on PyPI); links are absolute so they work on the PyPI page.
 

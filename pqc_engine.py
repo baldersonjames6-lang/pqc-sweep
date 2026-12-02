@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - exercised by monkeypatching in tests
     get_full_name_for_node = None
 
 TOOL_NAME = "pqc-sweep"
-TOOL_VERSION = "0.2.0"
+TOOL_VERSION = "0.3.0"
 TOOL_FILES = {"pqc_envelope.py", "pqc_engine.py", "pqc_cli.py"}
 SKIP_DIRS = {".git", ".venv", "venv", "env", "__pycache__", ".pqc_sweep", "node_modules", ".tox", ".mypy_cache"}
 
@@ -58,8 +58,8 @@ PYCRYPTODOME_APIS = {
 
 ENVELOPE_MODULE = "pqc_envelope"
 ENVELOPE_CLASS = "QuantumSafeHybridEnvelope"
-ENVELOPE_KEY_LOADER = "load_mlkem_public_key"
-ENVELOPE_PRIVATE_LOADER = "load_mlkem_private_key"
+ENVELOPE_KEY_LOADER = "load_pqc_public_key"
+ENVELOPE_PRIVATE_LOADER = "load_pqc_private_key"
 ENVELOPE_IMPORT = f"from {ENVELOPE_MODULE} import {ENVELOPE_CLASS}, {ENVELOPE_PRIVATE_LOADER}, {ENVELOPE_KEY_LOADER}"
 
 # Fixed namespace so the CBOM serial number is a pure function of the scanned sources.
@@ -69,11 +69,11 @@ RSA_OID = "1.2.840.113549.1.1.1"
 EC_OID = "1.2.840.10045.2.1"
 _RSA_CLASSICAL_BITS = {1024: 80, 2048: 112, 3072: 128, 4096: 152, 7680: 192, 15360: 256}
 
-MLKEM768_CIPHERTEXT_BYTES = 1088
+XWING_CIPHERTEXT_BYTES = 1120  # ML-KEM-768 (1088) + X25519 (32)
 GCM_NONCE_BYTES = 12
 GCM_TAG_BYTES = 16
-ENVELOPE_HEADER = "pqc:v1:mlkem768"
-BINARY_MAGIC = b"PQC\x01"
+ENVELOPE_HEADER = "pqc:v2:xwing"
+BINARY_MAGIC = b"PQC\x02"
 
 DIALECTS = ("postgresql", "mysql", "mssql", "sqlite")
 
@@ -89,7 +89,7 @@ def envelope_length(max_plaintext_bytes: int) -> int:
     return (
         len(ENVELOPE_HEADER)
         + 3
-        + b64len(MLKEM768_CIPHERTEXT_BYTES)
+        + b64len(XWING_CIPHERTEXT_BYTES)
         + b64len(GCM_NONCE_BYTES)
         + b64len(max_plaintext_bytes + GCM_TAG_BYTES)
     )
@@ -98,7 +98,7 @@ def envelope_length(max_plaintext_bytes: int) -> int:
 def column_width(max_plaintext_bytes: int) -> int:
     """Smallest power of two (>= 2048) that fits both stored forms of the envelope.
 
-    Text form: `pqc:v1:mlkem768:...` from QuantumSafeHybridEnvelope.encrypt.
+    Text form: `pqc:v2:xwing:...` from QuantumSafeHybridEnvelope.encrypt.
     Binary form: base64 of the bytes from encrypt_bytes (what rewritten `.encrypt()` call sites return,
     typically base64-encoded by the caller before storage).
     """
@@ -106,7 +106,7 @@ def column_width(max_plaintext_bytes: int) -> int:
     def b64len(n: int) -> int:
         return 4 * ((n + 2) // 3)
 
-    binary = len(BINARY_MAGIC) + MLKEM768_CIPHERTEXT_BYTES + GCM_NONCE_BYTES + max_plaintext_bytes + GCM_TAG_BYTES
+    binary = len(BINARY_MAGIC) + XWING_CIPHERTEXT_BYTES + GCM_NONCE_BYTES + max_plaintext_bytes + GCM_TAG_BYTES
     width = max(envelope_length(max_plaintext_bytes), b64len(binary))
     return max(2048, 1 << (width - 1).bit_length())
 
@@ -259,7 +259,7 @@ def remediation_text(algorithm: str, functions: set, library: str | None = None)
         return "manual review: ECC usage is reported but not auto-rewritten"
     if functions & {"encrypt", "decrypt"}:
         return (f"auto-rewritable: encrypt/decrypt call sites move to {ENVELOPE_MODULE}.{ENVELOPE_CLASS} "
-                "(ML-KEM-768 + AES-256-GCM; decrypt keeps an RSA fallback for legacy data)")
+                "(hybrid X-Wing = X25519 + ML-KEM-768, AES-256-GCM; decrypt keeps an RSA fallback for legacy data)")
     if functions & {"sign", "verify"}:
         return "manual review: migrate signatures to ML-DSA (FIPS 204); not auto-rewritten"
     return "manual review: RSA key generation found; migrate its consumers (not auto-rewritten)"
@@ -1018,12 +1018,12 @@ class TaintTracker(ast.NodeVisitor):
 # ====================================================================================
 #
 # Rewrite rules (identical for the libcst and ast rewriters):
-#   <key>.encrypt(data, <RSA padding>)  ->  QuantumSafeHybridEnvelope().encrypt_bytes(data, load_mlkem_public_key())
+#   <key>.encrypt(data, <RSA padding>)  ->  QuantumSafeHybridEnvelope().encrypt_bytes(data, load_pqc_public_key())
 #   <key>.decrypt(ct, <RSA padding>)    ->  QuantumSafeHybridEnvelope().decrypt(
-#                                              ct, {'mlkem': load_mlkem_private_key, 'rsa': <key>},
+#                                              ct, {'pqc': load_pqc_private_key, 'rsa': <key>},
 #                                              legacy_padding=<RSA padding>)
 # Both keep the call's return type (bytes). Decrypt keeps the original RSA key and padding, so data written
-# before the migration still decrypts; the ML-KEM private key is only loaded when a PQC value is read.
+# before the migration still decrypts; the X-Wing private key is only loaded when a PQC value is read.
 # In functions that were rewritten, RSA key generation / .public_key() assignments that are no longer
 # referenced are removed. Key generation elsewhere, signatures and ECC are never touched.
 
@@ -1133,7 +1133,7 @@ class ASTMutator(ast.NodeTransformer):
             new = self._envelope("encrypt_bytes", [node.args[0], loader])
         else:
             keys = ast.Dict(
-                keys=[ast.Constant(value="mlkem"), ast.Constant(value="rsa")],
+                keys=[ast.Constant(value="pqc"), ast.Constant(value="rsa")],
                 values=[ast.Name(id=ENVELOPE_PRIVATE_LOADER, ctx=ast.Load()), node.func.value],
             )
             new = self._envelope("decrypt", [node.args[0], keys], [ast.keyword(arg="legacy_padding", value=_padding_arg(node, self.mod))])
@@ -1282,7 +1282,7 @@ if cst is not None:
             else:
                 receiver = self._code(updated.func.value)
                 code = (
-                    f"{ENVELOPE_CLASS}().decrypt({data}, {{'mlkem': {ENVELOPE_PRIVATE_LOADER}, 'rsa': {receiver}}}, "
+                    f"{ENVELOPE_CLASS}().decrypt({data}, {{'pqc': {ENVELOPE_PRIVATE_LOADER}, 'rsa': {receiver}}}, "
                     f"legacy_padding={self._code(pad)})"
                 )
             self.rewritten.append((".".join(self._scope) or "<module>", op))
@@ -1400,7 +1400,7 @@ def mutate_source(source: str, filename: str, mod: _Module | None = None, prefer
 def review_notes(mod: _Module) -> list[str]:
     """Encrypt sites whose RSA key is chosen by the caller (a parameter or an attribute).
 
-    The rewrite encrypts to the single ML-KEM key configured for the deployment, which is right for
+    The rewrite encrypts to the single post-quantum (X-Wing) key configured for the deployment, which is right for
     data-at-rest pipelines but changes behaviour where code encrypts *to a particular recipient's* key
     (key transport between parties). Those sites are listed for human review.
     """
@@ -1426,7 +1426,7 @@ def review_notes(mod: _Module) -> list[str]:
         )
         notes.append(
             f"{mod.relpath}:{node.lineno} {fn}(): encrypted to RSA key `{ast.unparse(recv)}` ({origin}); "
-            "the rewrite encrypts to the deployment's ML-KEM key instead. Confirm this is data-at-rest, not per-recipient key transport."
+            "the rewrite encrypts to the deployment's X-Wing key instead. Confirm this is data-at-rest, not per-recipient key transport."
         )
     return notes
 
@@ -1583,7 +1583,7 @@ def generate_ddl_diff(findings: list[dict], path: str, max_plaintext_bytes: int 
             statements.append(stmt)
 
     header = [
-        "-- pqc-sweep migration: ML-KEM-768 hybrid envelope widens ciphertext columns.",
+        "-- pqc-sweep migration: X-Wing (X25519 + ML-KEM-768) hybrid envelope widens ciphertext columns.",
         f"-- dialect: {dialect}; envelope for a {max_plaintext_bytes}-byte plaintext = "
         f"{envelope_length(max_plaintext_bytes)} chars (RSA-2048 base64 ~344); VARCHAR({width}) chosen.",
     ]

@@ -12,7 +12,7 @@ Please include:
 ## Scope
 
 In scope:
-- **`pqc_envelope.py`:** the injected runtime (ML-KEM-768 → HKDF-SHA256 → AES-256-GCM, legacy RSA fallback);
+- **`pqc_envelope.py`:** the injected runtime (X-Wing hybrid X25519 + ML-KEM-768 → HKDF-SHA256 → AES-256-GCM, v1 and legacy RSA read fallbacks);
 - **rewrites that weaken security:** for example a rewrite that drops encryption, changes padding on the legacy path, or leaks plaintext;
 - **report leaks:** data from scanned code appearing in `cbom.json` or `migration.sql` despite redaction;
 - **SQL injection** through identifiers or literals in generated migrations.

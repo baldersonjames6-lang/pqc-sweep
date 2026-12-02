@@ -1,5 +1,5 @@
--- pqc-sweep migration: ML-KEM-768 hybrid envelope widens ciphertext columns.
--- dialect: postgresql; envelope for a 320-byte plaintext = 1934 chars (RSA-2048 base64 ~344); VARCHAR(2048) chosen.
+-- pqc-sweep migration: X-Wing (X25519 + ML-KEM-768) hybrid envelope widens ciphertext columns.
+-- dialect: postgresql; envelope for a 320-byte plaintext = 1975 chars (RSA-2048 base64 ~344); VARCHAR(2048) chosen.
 BEGIN;
 -- PQC-001: main_pipeline.py:13 df['client_email'] -> crypto_utils.encrypt_pii(data_string) -> df['secure_email']
 --   sink: main_pipeline.py:17 pandas.to_sql: df.to_sql('client_secure_vault', con=engine, if_exists='append')
