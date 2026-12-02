@@ -20,7 +20,7 @@ def test_sweep_then_pipeline_writes_decryptable_ciphertext(demo_repo, tmp_path):
 
     pub, priv = pe.generate_keypair(str(tmp_path / "keys"))
     db = tmp_path / "pipeline.db"
-    env = dict(os.environ, PQC_MLKEM768_PUBLIC_KEY=pub, PQC_MLKEM768_PRIVATE_KEY=priv, PIPELINE_DB_URL=f"sqlite:///{db}")
+    env = dict(os.environ, PQC_XWING_PUBLIC_KEY=pub, PQC_XWING_PRIVATE_KEY=priv, PIPELINE_DB_URL=f"sqlite:///{db}")
     run = subprocess.run([sys.executable, "main_pipeline.py"], capture_output=True, text=True, cwd=demo_repo, env=env)
     assert run.returncode == 0, run.stderr
     assert "Batch processed." in run.stdout
@@ -33,7 +33,7 @@ def test_sweep_then_pipeline_writes_decryptable_ciphertext(demo_repo, tmp_path):
     assert len(raw) == pe.binary_envelope_length(len(plaintext.encode()))
     assert len(token) <= column_width(320)
 
-    # The rewritten decrypt_pii reads the new value (ML-KEM) *and* legacy RSA values with the same call.
+    # The rewritten decrypt_pii reads the new value (X-Wing hybrid) *and* legacy RSA values with the same call.
     check = (
         "import base64, sys\n"
         "from cryptography.hazmat.primitives import hashes\n"
@@ -49,7 +49,7 @@ def test_sweep_then_pipeline_writes_decryptable_ciphertext(demo_repo, tmp_path):
     assert out.stdout.splitlines() == [plaintext, "legacy-row"]
 
 
-def test_legacy_reads_work_without_mlkem_private_key(demo_repo):
+def test_legacy_reads_work_without_pqc_private_key(demo_repo):
     sweep = subprocess.run([sys.executable, "pqc_cli.py", "--repo", demo_repo], capture_output=True, text=True, cwd=ROOT)
     assert sweep.returncode == 0, sweep.stdout + sweep.stderr
     check = (
@@ -61,7 +61,7 @@ def test_legacy_reads_work_without_mlkem_private_key(demo_repo):
         "oaep = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)\n"
         "print(decrypt_pii(base64.b64encode(k.public_key().encrypt(b'old', oaep)).decode(), k))\n"
     )
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PQC_MLKEM768")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PQC_")}
     out = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True, cwd=demo_repo, env=env)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "old"

@@ -10,7 +10,7 @@ import pqc_engine
 from pqc_engine import TaintTracker, mutate_repo, mutate_source
 from tests.conftest import ROOT
 
-ENVELOPE_IMPORT = "from pqc_envelope import QuantumSafeHybridEnvelope, load_mlkem_private_key, load_mlkem_public_key"
+ENVELOPE_IMPORT = "from pqc_envelope import QuantumSafeHybridEnvelope, load_pqc_private_key, load_pqc_public_key"
 
 COMMENTED = '''\
 """Crypto helpers."""
@@ -101,8 +101,8 @@ def test_libcst_preserves_comments(make_repo):
         assert comment in new, comment
     assert '"""Crypto helpers."""' in new
     assert "rsa" not in new and "padding" not in new  # unused rsa/padding imports dropped
-    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data_string.encode(), load_mlkem_public_key())" in new
-    assert "generate_private_key" not in new and "public_key()" not in new.replace("load_mlkem_public_key()", "")
+    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data_string.encode(), load_pqc_public_key())" in new
+    assert "generate_private_key" not in new and "public_key()" not in new.replace("load_pqc_public_key()", "")
     lines = new.splitlines()
     assert lines.index("from __future__ import annotations") < lines.index(ENVELOPE_IMPORT)
     compile(new, "crypto_utils.py", "exec")
@@ -113,7 +113,7 @@ def test_ast_fallback_drops_comments_but_is_valid(make_repo):
     new, mutated, _, rewriter = mutate_source(mod.source, mod.relpath, mod, prefer_cst=False)
     assert rewriter == "ast" and mutated == ["encrypt_pii (encrypt x1)"]
     assert "# Generate the key pair" not in new
-    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data_string.encode(), load_mlkem_public_key())" in new
+    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data_string.encode(), load_pqc_public_key())" in new
     assert "generate_private_key" not in new
     compile(new, "crypto_utils.py", "exec")
 
@@ -126,10 +126,10 @@ def test_realistic_call_sites(make_repo, prefer_cst):
         ["asym_encrypt (encrypt x1)", "asym_decrypt (decrypt x1)", "Vault.seal (encrypt x1)", "Vault.open (decrypt x1)"]
     )
     norm = new.replace('"', "'")
-    assert "QuantumSafeHybridEnvelope().encrypt_bytes(message, load_mlkem_public_key())" in norm
-    assert "QuantumSafeHybridEnvelope().decrypt(encrypted, {'mlkem': load_mlkem_private_key, 'rsa': private_key}, legacy_padding=OAEP)" in norm
-    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data, load_mlkem_public_key())" in norm
-    assert "QuantumSafeHybridEnvelope().decrypt(blob, {'mlkem': load_mlkem_private_key, 'rsa': self.private_key}, legacy_padding=PKCS1v15())" in norm
+    assert "QuantumSafeHybridEnvelope().encrypt_bytes(message, load_pqc_public_key())" in norm
+    assert "QuantumSafeHybridEnvelope().decrypt(encrypted, {'pqc': load_pqc_private_key, 'rsa': private_key}, legacy_padding=OAEP)" in norm
+    assert "QuantumSafeHybridEnvelope().encrypt_bytes(data, load_pqc_public_key())" in norm
+    assert "QuantumSafeHybridEnvelope().decrypt(blob, {'pqc': load_pqc_private_key, 'rsa': self.private_key}, legacy_padding=PKCS1v15())" in norm
     # key generation helper and signatures untouched; padding still imported because OAEP/PSS still use it
     assert "private_key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)" in new
     assert "private_key.public_key()" in new  # (ast fallback re-renders the tuple with parentheses)

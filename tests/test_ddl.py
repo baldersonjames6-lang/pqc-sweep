@@ -210,7 +210,7 @@ def test_identifier_quoting_escapes():
     assert alter_column_sql("t]x", "c", 2048, "mssql").startswith("ALTER TABLE [t]]x]")
 
 
-@pytest.mark.parametrize("plaintext, width", [(0, 2048), (320, 2048), (400, 2048), (500, 4096), (2000, 8192)])
+@pytest.mark.parametrize("plaintext, width", [(0, 2048), (320, 2048), (374, 2048), (375, 4096), (400, 4096), (2000, 8192)])
 def test_column_width_always_fits_envelope(plaintext, width):
     assert column_width(plaintext) == width
     assert envelope_length(plaintext) <= column_width(plaintext)

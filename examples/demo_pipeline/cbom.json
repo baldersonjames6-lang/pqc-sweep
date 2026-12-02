@@ -9,7 +9,7 @@
         {
           "type": "application",
           "name": "pqc-sweep",
-          "version": "0.2.0"
+          "version": "0.3.0"
         }
       ]
     },
@@ -53,7 +53,7 @@
         },
         {
           "name": "pqc-sweep:remediation",
-          "value": "auto-rewritable: encrypt/decrypt call sites move to pqc_envelope.QuantumSafeHybridEnvelope (ML-KEM-768 + AES-256-GCM; decrypt keeps an RSA fallback for legacy data)"
+          "value": "auto-rewritable: encrypt/decrypt call sites move to pqc_envelope.QuantumSafeHybridEnvelope (hybrid X-Wing = X25519 + ML-KEM-768, AES-256-GCM; decrypt keeps an RSA fallback for legacy data)"
         }
       ]
     },
@@ -98,7 +98,7 @@
         },
         {
           "name": "pqc-sweep:remediation",
-          "value": "auto-rewritable: encrypt/decrypt call sites move to pqc_envelope.QuantumSafeHybridEnvelope (ML-KEM-768 + AES-256-GCM; decrypt keeps an RSA fallback for legacy data)"
+          "value": "auto-rewritable: encrypt/decrypt call sites move to pqc_envelope.QuantumSafeHybridEnvelope (hybrid X-Wing = X25519 + ML-KEM-768, AES-256-GCM; decrypt keeps an RSA fallback for legacy data)"
         },
         {
           "name": "pqc-sweep:taint-flow",
